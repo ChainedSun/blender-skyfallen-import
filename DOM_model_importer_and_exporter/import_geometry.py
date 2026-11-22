@@ -3,7 +3,30 @@ import re
 import bpy
 import bmesh
 from bpy_extras.io_utils import axis_conversion
+from mathutils import Matrix, Vector
 from .skyfallen import SFGeometry
+
+# What every bone of an imported skeleton keeps for the animation importer (dom_anim_import): its place
+# in the skeleton's order (a .bsa lists its bones in that order) and its rest place as the file gives it
+# (the inverse of the bone's stored matrix; 16 numbers row by row), in the file's own space like the
+# armature itself.
+BONE_INDEX = "dom_index"
+BONE_REST = "dom_rest"
+
+
+def file_rest_place(sf_bone):
+    """A bone's rest place in the model: the file stores its inverse, row by row with the position in
+    the last row, so it is the inverse of the transposed matrix."""
+    return Matrix(sf_bone.matrix).transposed().inverted()
+
+# The textures a 4.6+ material names in its parameters, by the keys load_material_from_vmsp takes.
+PARAM_TEXTURES = (
+    ("texDiffuse", "diffuse"),
+    ("texSpecular", "specular"),
+    ("texBump", "bump"),
+    ("texMixed", "mixed"),
+    ("texEnvmask", "envmask"),
+)
 
 
 def check_dds_support():
@@ -193,6 +216,31 @@ def load_texture(material, texname, dirname):
     links.new(node_bsdf.outputs["BSDF"], node_output.inputs["Surface"])
 
 
+def find_texture_file(dirname, texname):
+    """The file in dirname for a texture name a model gives (a .tga name is looked for as .dds; the
+    name itself, then its _hi version), or ''."""
+    if not texname:
+        return ""
+    base, ext = os.path.splitext(texname)
+    if ext.lower() == ".tga":
+        ext = ".dds"
+    for candidate in (base + ext, base + "_hi" + ext):
+        if os.path.isfile(os.path.join(dirname, candidate)):
+            return candidate
+    return ""
+
+
+def textures_from_params(sf_mat, dirname):
+    """The texture files a 4.6+ material names that are in dirname, by load_material_from_vmsp's keys."""
+    found = {}
+    for param, key in PARAM_TEXTURES:
+        value = sf_mat.params.get(param)
+        name = find_texture_file(dirname, value) if isinstance(value, str) else ""
+        if name:
+            found[key] = name
+    return found
+
+
 def load_material_from_vmsp(material, vmsp_textures, dirname, material_type=None):
     """Load material with multiple textures from VMSP data"""
     material.use_nodes = True
@@ -218,9 +266,13 @@ def load_material_from_vmsp(material, vmsp_textures, dirname, material_type=None
 
     if is_alpha_material:
         print(f"  Detected glow/alpha material type")
-        # Enable alpha blending
-        material.blend_method = "BLEND"
-        material.shadow_method = "NONE"
+        # Enable alpha blending (Blender 4.2 replaced these settings: set the ones this Blender has)
+        if hasattr(material, "surface_render_method"):
+            material.surface_render_method = "BLENDED"
+        elif hasattr(material, "blend_method"):
+            material.blend_method = "BLEND"
+        if hasattr(material, "shadow_method"):
+            material.shadow_method = "NONE"
 
     y_offset = 300
 
@@ -339,13 +391,17 @@ def read(file, operation):
         print("⚠ WARNING: DDS addon may not be installed/enabled!")
         print("  Install from: https://github.com/matyalatte/Blender-DDS-Addon")
 
-    amt = bpy.data.armatures.new("Skeleton")
-    root_name = os.path.basename(operation.filepath)
-    root = bpy.data.objects.new(root_name, amt)
-    root.matrix_world = axis_conversion(from_forward="Z", from_up="Y").to_4x4()
-    bpy.context.collection.objects.link(root)
-
     sf_geom = SFGeometry(file)
+    model_name = os.path.splitext(os.path.basename(operation.filepath))[0]
+    to_blender = axis_conversion(from_forward="Z", from_up="Y").to_4x4()
+
+    # A skinned model hangs under its armature (which carries the axis change); a static one has none.
+    root = None
+    if sf_geom.bones:
+        amt = bpy.data.armatures.new("Skeleton")
+        root = bpy.data.objects.new(os.path.basename(operation.filepath), amt)
+        root.matrix_world = to_blender
+        bpy.context.collection.objects.link(root)
 
     print(f"\nGeometry info:")
     print(f"  Materials in file: {len(sf_geom.materials)}")
@@ -440,6 +496,17 @@ def read(file, operation):
                     print(f"✗ VMSP material loading failed: {e}")
                     material_loaded = False
 
+        # A 4.6+ material names its own textures (diffuse, specular, bump...): use the ones found here
+        if not material_loaded and sf_mat.params:
+            param_textures = textures_from_params(sf_mat, dirname)
+            if "diffuse" in param_textures:
+                print(f"Using the material's own textures ({sf_mat.kind}): {param_textures}")
+                try:
+                    load_material_from_vmsp(material, param_textures, dirname)
+                    material_loaded = True
+                except Exception as e:
+                    print(f"✗ Loading the material's textures failed: {e}")
+
         # Fallback to traditional texture loading from material texture name
         if not material_loaded:
             print(f"Using traditional texture search for: '{sf_mat.texture}'")
@@ -456,8 +523,10 @@ def read(file, operation):
         bpy.context.view_layer.objects.active = root
         bpy.ops.object.mode_set(mode="EDIT")
 
+        created = []
         for sf_bone in sf_geom.bones:
             bone = amt.edit_bones.new(sf_bone.name)
+            created.append(bone.name)   # Blender adds .001 to a repeated name
             bone.head = sf_bone.pos_start
             bone.tail = sf_bone.pos_end
             bone.use_deform = True
@@ -470,90 +539,110 @@ def read(file, operation):
 
         bpy.ops.object.mode_set(mode="OBJECT")
 
+        for sf_bone, name in zip(sf_geom.bones, created):
+            bone = amt.bones[name]
+            bone[BONE_INDEX] = sf_bone.id
+            bone[BONE_REST] = [value for row in file_rest_place(sf_bone) for value in row]
+
+    # One mesh for the whole model: one vertex for each of the file's vertices a triangle uses, one
+    # material slot for each material the fragments use, the triangles in fragment order. A triangle
+    # whose corners already make a face (the back of a two-sided surface) gets its own copies of the
+    # corners, so it is kept; a triangle with a repeated corner is left out.
+    mesh = bpy.data.meshes.new(model_name)
+    obj = bpy.data.objects.new(model_name, mesh)
+    b_mesh = bmesh.new()
+    uv_layer = b_mesh.loops.layers.uv.new()
+    shared = {}       # file vertex index -> its bmesh vertex
+    file_index = []   # file vertex index of each bmesh vertex, in the order they are made
+    owner = {}        # file vertex index -> the first fragment using it (its bone remap)
+    slots = {}        # material index -> slot
+    copied = degenerate = 0
+
+    def new_vertex(index):
+        vertex = b_mesh.verts.new(sf_geom.vertices[index].pos)
+        file_index.append(index)
+        return vertex
+
     for frag in sf_geom.fragments:
-        name = sf_geom.materials[frag.mat_id].name
-        mesh = bpy.data.meshes.new(name)
-        obj = bpy.data.objects.new(name, mesh)
-        obj.parent = root
-        bpy.context.collection.objects.link(obj)
-
-        # Push material
-        material = materials[frag.mat_id]
-        obj.data.materials.append(material)
-
-        # Push vertices and faces to mesh
-        offset = frag.faces_offset
-        length = frag.faces_length
-        indices = sf_geom.get_indices(offset, length)
-
-        b_mesh = bmesh.new()
-        b_mesh.from_mesh(mesh)
-
-        # Vertices
-        tex_coords = []
-        for i in indices:
-            sf_vertex = sf_geom.vertices[i]
-            vertex = b_mesh.verts.new()
-            vertex.co = sf_vertex.pos
-            vertex.normal = sf_vertex.normal
-            tex_coords.append(sf_vertex.tex_uv)
-
-        b_mesh.verts.ensure_lookup_table()
-        b_mesh.verts.index_update()
-
-        # Faces
-        for i in range(offset, offset + length):
-            ids = sf_geom.faces[i].get_mapped_indices(indices)
-            idx_1 = b_mesh.verts[ids[0]]
-            idx_2 = b_mesh.verts[ids[1]]
-            idx_3 = b_mesh.verts[ids[2]]
+        if frag.mat_id not in slots:
+            slots[frag.mat_id] = len(slots)
+            mesh.materials.append(materials[frag.mat_id])
+        for triangle in sf_geom.fragment_triangles(frag):
+            if len(set(triangle)) < 3:
+                degenerate += 1
+                continue
+            corners = []
+            for index in triangle:
+                if index not in shared:
+                    shared[index] = new_vertex(index)
+                    owner[index] = frag
+                corners.append(shared[index])
             try:
-                b_mesh.faces.new((idx_1, idx_2, idx_3))
-            except:
-                msg = "Warning: Skipped face for '{}' ({})"
-                print(msg.format(name, frag.mat_id))
+                face = b_mesh.faces.new(corners)
+            except ValueError:
+                face = b_mesh.faces.new([new_vertex(index) for index in triangle])
+                copied += 1
+            face.material_index = slots[frag.mat_id]
+            face.smooth = True
+            for loop, index in zip(face.loops, triangle):
+                loop[uv_layer].uv = sf_geom.vertices[index].tex_uv
 
-        # Texture coordinates
-        uv_layer = b_mesh.loops.layers.uv.new()
-        for face in b_mesh.faces:
-            for loop in face.loops:
-                loop[uv_layer].uv = tex_coords[loop.vert.index]
+    b_mesh.to_mesh(mesh)
+    b_mesh.free()
+    if copied or degenerate:
+        print(f"Two-sided triangles kept with their own corners: {copied}; triangles with a repeated corner left out: {degenerate}")
 
-        b_mesh.to_mesh(mesh)
-        b_mesh.free()
+    # An animated mesh's other frames, as shape keys (Frame 1 is the mesh itself)
+    if sf_geom.frames:
+        obj.shape_key_add(name="Frame 1", from_mix=False)
+        for number, frame in enumerate(sf_geom.frames, start=2):
+            key = obj.shape_key_add(name=f"Frame {number}", from_mix=False)
+            for vertex_id, index in enumerate(file_index):
+                key.data[vertex_id].co = frame[index].pos
+        print(f"Vertex animation: {len(sf_geom.frames) + 1} frames, as shape keys")
 
-        # Vertices weights and armature modifier
-        if not sf_geom.bones:
-            continue
+    # The file's normals
+    try:
+        normals = [Vector(sf_geom.vertices[index].normal).normalized() for index in file_index]
+        mesh.normals_split_custom_set_from_vertices(normals)
+    except Exception as e:
+        print(f"Warning: the file's normals could not be set: {e}")
 
-        for vertex_id in range(len(indices)):
-            index = indices[vertex_id]
+    bpy.context.collection.objects.link(obj)
+    if root:
+        obj.parent = root
+
+        # Weights: each vertex's bones through its fragment's remap (a slot the fragment leaves unused,
+        # 255, and a weight of 0 are skipped)
+        groups = {}
+        for vertex_id, index in enumerate(file_index):
             sf_vertex = sf_geom.vertices[index]
-
+            frag = owner[index]
             for i in range(frag.vertex_bones):
                 local_bone_id = sf_vertex.bones[i]
                 weight = sf_vertex.weights[i]
-                if local_bone_id >= 254 or weight <= 0:
+                if weight <= 0 or local_bone_id >= len(frag.bone_remap):
                     continue
-
                 bone_id = frag.bone_remap[local_bone_id]
+                if bone_id >= len(sf_geom.bones):
+                    continue
                 bone_name = sf_geom.bones[bone_id].name
-
-                group = obj.vertex_groups.get(bone_name)
-                if not group:
-                    group = obj.vertex_groups.new(name=bone_name)
-
-                group.add([vertex_id], weight, "REPLACE")
+                if bone_name not in groups:
+                    groups[bone_name] = obj.vertex_groups.new(name=bone_name)
+                groups[bone_name].add([vertex_id], weight, "REPLACE")
 
         modifier = obj.modifiers.new(type="ARMATURE", name="Armature")
         modifier.object = root
         modifier.use_bone_envelopes = False
+    else:
+        obj.matrix_world = to_blender
 
     print("\n" + "=" * 70)
     print("IMPORT COMPLETE")
     print("=" * 70)
     print(
-        f"Imported {len(materials)} materials and {len(sf_geom.fragments)} mesh objects"
+        f"Imported {len(sf_geom.fragments)} fragments as one object with {len(slots)} materials "
+        f"({len(mesh.vertices)} vertices, {len(mesh.polygons)} triangles)"
     )
     print("\nCheck the console output above for texture loading details.")
     print("If textures failed to load, ensure DDS addon is installed and enabled.")

@@ -32,7 +32,7 @@ def read_string(file):
     terminator = read_struct('B', file)
     if terminator != 0x00:
         print('No terminator for string', string)
-    return string.decode('cp1251')
+    return string.decode('cp1251', errors='replace')
 
 
 def read_vector(file):
@@ -85,13 +85,14 @@ class SFVersionHeader:
 
 
 class SFExportMeshVersion(SFVersionHeader):
-    # Appended v_num(4, 7) to route through the >= 4.6 struct logic
-    known = [v_num(4, 4), v_num(4, 5), v_num(4, 6), v_num(4, 7)]
+    # The versions this parser reads: Dawn of Magic 2 has 4.2 to 4.8 (a skinned 4.2 model has an older
+    # skeleton section, which is not read).
+    known = [v_num(4, 2), v_num(4, 4), v_num(4, 5), v_num(4, 6), v_num(4, 7), v_num(4, 8)]
 
     def __init__(self, file):
         super(SFExportMeshVersion, self).__init__(file)
         if self.v_num not in self.known:
-            raise ValueError(f"Unsupported Skyfallen geometry version: {self.major}.{self.minor} (Parsed v_num: {self.v_num}). Known supported versions: 4.4, 4.5, 4.6, 4.7")
+            raise ValueError(f"Unsupported Skyfallen geometry version: {self.major}.{self.minor}. Known supported versions: 4.2 to 4.8")
 
     def __str__(self):
         ver = super(SFExportMeshVersion, self).__str__()
@@ -101,6 +102,8 @@ class SFExportMeshVersion(SFVersionHeader):
 # ------------------------------------------------------------------------------
 # Mesh Format
 # ------------------------------------------------------------------------------
+ANIMATED_FRAMES = 12
+
 class SFMeshFormat:
     def __init__(self, file, version_number):
         self.v_num = version_number
@@ -110,6 +113,9 @@ class SFMeshFormat:
         self.skinned = bool(flags & (1 << 0))
         self.tiled = bool(flags & (1 << 1))
         self.stripped = bool(flags & (1 << 2))
+        # Vertex animation: the vertices come ANIMATED_FRAMES times, one whole frame after another
+        # (grass, ...; measured on 118 Dawn of Magic 2 models, all 12 frames).
+        self.animated = bool(flags & (1 << 3))
         self.scaled = bool(flags & (1 << 29))
 
         if self.scaled:
@@ -131,32 +137,90 @@ class SFMeshFormat:
 # ------------------------------------------------------------------------------
 # Materials
 # ------------------------------------------------------------------------------
-class SFMaterial:
-    def __init__(self, file, v_num=4006):
-        self.name = read_string(file)
-        if not self.name:
-            self.name = '__noname'
-        self.texture = read_string(file)
+# The game's material types (its material classes, by the names the files use from 4.6 on).
+MATERIAL_TYPES = frozenset((
+    'bumpspecular', 'bumpspecularenvbump', 'bumpspecularenvmask', 'depth', 'diffuse', 'diffusecolor',
+    'diffusecolorenvmask', 'diffusedetail', 'diffuseenv', 'diffuseenvbump', 'diffuseenvmask', 'freeze',
+    'landscape', 'landscapeshadow', 'scroll', 'scrollcomposite', 'scrollmask', 'shadow', 'solid',
+    'specular', 'specularenv', 'specularenvmask',
+))
 
-        if v_num < 4007:
-            # V4.4 - V4.6: Read old string padding
-            read_string(file)
-            read_string(file)
-            read_string(file)
-            read_string(file)
+
+def peek_string(file):
+    """The string at the file's position without moving, or None when what is there is not one."""
+    start = file.tell()
+    try:
+        data = file.read(4)
+        if len(data) < 4:
+            return None
+        length = struct.unpack('I', data)[0]
+        if not 1 <= length < 128:
+            return None
+        text = file.read(length + 1)
+        if len(text) < length + 1 or text[-1] != 0 or not all(32 <= c < 127 for c in text[:-1]):
+            return None
+        return text[:-1].decode('latin-1')
+    finally:
+        file.seek(start)
+
+
+class SFMaterial:
+    """A material. name and texture (the diffuse texture's file name) in every version; from 4.6 on
+    also kind (the material type, one of MATERIAL_TYPES) and params (each parameter by name).
+
+    Up to 4.5 (the game's 0x0064DE10): name, texture, four strings, 120 bytes.
+    From 4.6 (0x0064E4F0): type, name, 56 bytes, the parameter count (from 4.7; before that each
+    type has its own number, so the parameters run until the next material's type name, or the next
+    section), then each parameter: name, type, value. Types: 0 bool (1 byte), 1 int, 2 float,
+    3 / 4 colour or vector (4 floats), 5 texture transform (80 bytes before 4.7, 20 in 4.7, 32 from
+    4.8; kept as bytes), 6 string (texDiffuse, texBump, ...)."""
+
+    def __init__(self, file, v_num=4005):
+        self.kind = None
+        self.params = {}
+        if v_num < 4006:
+            self.name = read_string(file)
+            self.texture = read_string(file)
+            for _ in range(4):
+                read_string(file)
             read_struct('120s', file)
         else:
-            # V4.7: Binary properties block detected.
-            # We skip this dynamically in SFGeometry to ensure perfect alignment.
-            pass
+            self.kind = read_string(file)
+            self.name = read_string(file)
+            read_struct('56s', file)
+            count = read_struct('I', file) if v_num >= 4007 else None
+            while count is None or len(self.params) < count:
+                if count is None:
+                    following = peek_string(file)
+                    if following is None or following in MATERIAL_TYPES:
+                        break
+                self.read_param(file, v_num)
+            self.texture = self.params.get('texDiffuse', '')
+        if not self.name:
+            self.name = '__noname'
+
+    def read_param(self, file, v_num):
+        name = read_string(file)
+        kind = read_struct('I', file)
+        if kind == 0:
+            value = bool(read_struct('B', file))
+        elif kind == 1:
+            value = read_struct('i', file)
+        elif kind == 2:
+            value = read_struct('f', file)
+        elif kind in (3, 4):
+            value = read_struct('4f', file)
+        elif kind == 5:
+            value = file.read(80 if v_num < 4007 else 20 if v_num == 4007 else 32)
+        elif kind == 6:
+            value = read_string(file)
+        else:
+            raise Exception('Material {}: parameter {} has an unknown type {}'.format(self.name, name, kind))
+        self.params[name] = value
 
     def __str__(self):
-        string = 'MeshMaterial: name = {}, texture = {}'
-        return string.format(self.name, self.texture)
-
-    def __str__(self):
-        string = 'MeshMaterial: name = {}, texture = {}'
-        return string.format(self.name, self.texture)
+        string = 'MeshMaterial: name = {}, type = {}, texture = {}'
+        return string.format(self.name, self.kind, self.texture)
 
 
 # ------------------------------------------------------------------------------
@@ -189,7 +253,9 @@ class SFMeshFragment:
         self.faces_offset = read_struct('i', file) // 3
         self.faces_length = read_struct('i', file) // 3
 
-        if mesh_fmt.v_num >= v_num(4, 6):
+        # Added to the fragment's indices; in the files from 4.7 on (the game's reader, and every one of
+        # its 4.6 files ends its fragments where the vertices start only without it).
+        if mesh_fmt.v_num >= v_num(4, 7):
             self.vertex_offset = read_struct('i', file)
         else:
             self.vertex_offset = 0
@@ -277,12 +343,6 @@ class SFMeshFace:
     def __init__(self, file):
         self.ids = read_struct('HHH', file)
 
-    def get_mapped_indices(self, id_map):
-        vertex_id1 = id_map.index(self.ids[0])
-        vertex_id2 = id_map.index(self.ids[1])
-        vertex_id3 = id_map.index(self.ids[2])
-        return vertex_id1, vertex_id2, vertex_id3
-
     def __str__(self):
         string = 'MeshFace: {}'
         return string.format(self.ids)
@@ -332,6 +392,8 @@ class SFGeometry:
         self.mesh_format = SFMeshFormat(file, self.version.v_num)
         if self.mesh_format.tiled or self.mesh_format.stripped:
             raise Exception('Mesh format is not supproted')
+        if self.mesh_format.skinned and self.version.v_num < v_num(4, 4):
+            raise Exception('A skinned 4.2 model has an older skeleton section, which is not read')
 
         # Bones
         self.bones = []
@@ -343,48 +405,7 @@ class SFGeometry:
 
         # Materials
         material_count = read_header('MeshMaterials', file)
-        self.materials = []
-        
-        # --- V4.7 DYNAMIC ALIGNMENT PROTOCOL ---
-        current_pos = file.tell()
-        frag_skinned = struct.pack('I', calc_label('MeshFragmentsSkinned'))
-        frag_static = struct.pack('I', calc_label('MeshFragmentsStatic'))
-        
-        rest_of_file = file.read()
-        file.seek(current_pos) # Reset pointer
-        
-        # Scan binary stream for the geometry headers
-        offset_skinned = rest_of_file.find(frag_skinned)
-        offset_static = rest_of_file.find(frag_static)
-        
-        next_header_offset = -1
-        if offset_skinned != -1 and offset_static != -1:
-            next_header_offset = min(offset_skinned, offset_static)
-        elif offset_skinned != -1:
-            next_header_offset = offset_skinned
-        elif offset_static != -1:
-            next_header_offset = offset_static
-
-        if self.version.v_num >= 4007 and next_header_offset != -1:
-            print(f"[+] V4.7 Scanner aligned to next block. Gap size: {next_header_offset} bytes.")
-            # Parse the first material safely
-            if material_count > 0:
-                self.materials.append(SFMaterial(file, self.version.v_num))
-            
-            # Fill remaining materials with dummies (if any exist) to prevent desync
-            for _ in range(material_count - 1):
-                dummy = SFMaterial.__new__(SFMaterial)
-                dummy.name = "__noname"
-                dummy.texture = ""
-                self.materials.append(dummy)
-                
-            # FORCE PERFECT ALIGNMENT: Jump straight to the geometry fragments
-            file.seek(current_pos + next_header_offset)
-        else:
-            # Standard V4.4 - V4.6 parsing
-            for _ in range(material_count):
-                self.materials.append(SFMaterial(file, self.version.v_num))
-        # ---------------------------------------
+        self.materials = [SFMaterial(file, self.version.v_num) for _ in range(material_count)]
 
         # Fragments
         self.fragments = []
@@ -410,6 +431,12 @@ class SFGeometry:
             vertex = SFVertex(file, self.vertex_format, self.mesh_format)
             self.vertices.append(vertex)
 
+        # An animated mesh: self.vertices is its first frame; the rest, each a list like it.
+        self.frames = []
+        if self.mesh_format.animated:
+            for _ in range(ANIMATED_FRAMES - 1):
+                self.frames.append([SFVertex(file, self.vertex_format, self.mesh_format) for _ in range(vtx_count)])
+
         # Faces
         index_count = read_header('MeshIndices', file)
         self.faces = []
@@ -417,10 +444,8 @@ class SFGeometry:
             face = SFMeshFace(file)
             self.faces.append(face)
 
-    def get_indices(self, offset, length):
-        uniq = []
-        for i in range(offset, offset + length):
-            for index in self.faces[i].ids:
-                if index not in uniq:
-                    uniq.append(index)
-        return uniq
+    def fragment_triangles(self, fragment):
+        """The fragment's triangles, each as three indices into self.vertices."""
+        base = fragment.vertex_offset
+        start = fragment.faces_offset
+        return [tuple(base + i for i in face.ids) for face in self.faces[start:start + fragment.faces_length]]
