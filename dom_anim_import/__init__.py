@@ -33,7 +33,7 @@ import re
 import struct
 
 import bpy
-from bpy.props import CollectionProperty, StringProperty
+from bpy.props import CollectionProperty, EnumProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Quaternion, Vector
 
@@ -293,13 +293,64 @@ def summary(imported, failed, asked):
     if skipped_bones:
         text += f"; {len(skipped_bones)} have bones this skeleton lacks (skipped bones)"
     if failed:
-        text += f"; {len(failed)} could not be read: " + ", ".join(name for name, _reason in failed[:3]) + \
+        text += f"; {len(failed)} not imported (the console says why): " +", ".join(name for name, _reason in failed[:3]) + \
                 (" ..." if len(failed) > 3 else "")
     return text
 
 
+MATCH_BY_NAME = "__match_by_name__"
+
+
+def model_stem(armature_name):
+    """The name an armature's animations start with. The model importer names an armature after its file
+    (zoltar_stay.bma): without the extension and a closing "_stay" -> zoltar (zoltar_walk.bsa,
+    zoltar_attack01.bsa ...). The same rule as the model importer's model_base."""
+    name = armature_name
+    if name.lower().endswith((".bma", ".bms")):
+        name = name[:-4]
+    return name[:-5] if name.lower().endswith("_stay") else name
+
+
+def armature_for(path, armatures, fallback=None):
+    """The armature a .bsa belongs to: the one whose model name the file name starts with
+    (zoltar_attack01.bsa -> the zoltar_stay.bma armature), the longest such name winning (goblin_warrior_x
+    over goblin_warrior), among those with as many bones as the file. With no such name, fallback (the
+    selected armature) when its bones fit. Returns (armature or None, why not)."""
+    stem = os.path.splitext(os.path.basename(path))[0].lower()
+    count = bsa_bone_count(path)
+    if count is None:
+        return None, "not a .bsa this importer reads"
+    named = [(model_stem(armature.name).lower(), armature) for armature in armatures]
+    matches = [(name, armature) for name, armature in named if stem == name or stem.startswith(name + "_")]
+    fitting = [(name, armature) for name, armature in matches if skeleton_bone_count(armature) == count]
+    if fitting:
+        return max(fitting, key=lambda match: len(match[0]))[1], ""
+    if fallback is not None and fallback in armatures and skeleton_bone_count(fallback) == count:
+        return fallback, ""
+    if matches:
+        return None, (", ".join(armature.name for _name, armature in matches) +
+                      f" match the name but not its {count} bones")
+    return None, ("no armature's name starts it (" + ", ".join(armature.name for armature in armatures[:6]) +
+                  (" ..." if len(armatures) > 6 else "") + "); pick one in Armature")
+
+
+_armature_items = []   # Blender needs the list kept alive while the window shows it
+
+
+def armature_items(self, context):
+    _armature_items.clear()
+    _armature_items.append((MATCH_BY_NAME, "(match by name)",
+                            "Each file goes to the armature its name starts with: zoltar_attack01.bsa -> the "
+                            "zoltar_stay.bma armature (else to the selected armature, when its bones fit)"))
+    for obj in bpy.data.objects:
+        if has_skeleton_record(obj):
+            _armature_items.append((obj.name, obj.name, f"Every file onto {obj.name}"))
+    return _armature_items
+
+
 class ImportBSA(bpy.types.Operator, ImportHelper):
-    """Import Dawn of Magic .bsa animations onto the selected armature (select as many files as you like)"""
+    """Import Dawn of Magic .bsa animations (select as many files as you like); each goes to the armature its
+    name belongs to, or to the one picked in Armature"""
     bl_idname = "import_anim.dom_bsa"
     bl_label = "Import DOM BSA Animation"
 
@@ -307,26 +358,58 @@ class ImportBSA(bpy.types.Operator, ImportHelper):
     filter_glob: StringProperty(default="*.bsa", options={"HIDDEN"})
     files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
     directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    armature: EnumProperty(
+        name="Armature",
+        description="Which armature the animations go onto (only armatures made by the DoM model importer: a .bsa "
+                    "needs the bone order and rest pose it notes)",
+        items=armature_items,
+    )
 
     def execute(self, context):
-        armature = context.active_object
-        if not armature or armature.type != "ARMATURE":
-            self.report({"ERROR"}, "Select an armature first")
-            return {"CANCELLED"}
-        if not has_skeleton_record(armature):
-            self.report({"ERROR"}, "This armature has no skeleton record: import its model again with the DoM model importer "
-                                   "(it notes each bone's order and rest pose, which a .bsa needs)")
-            return {"CANCELLED"}
         names = sorted(f.name for f in self.files if f.name)
         paths = [os.path.join(self.directory, name) for name in names] if names else [self.filepath]
+        armatures = [obj for obj in bpy.data.objects if has_skeleton_record(obj)]
+        if not armatures:
+            self.report({"ERROR"}, "No armature made by the DoM model importer in this file: import the model first "
+                                   "(it notes each bone's order and rest pose, which a .bsa needs)")
+            return {"CANCELLED"}
 
-        imported, failed = import_files(armature, paths, context.window_manager)
-        for name, frames, keyed, unmatched in imported:
-            print(f"  {name}: {frames} frames on {keyed} bones" + (f", {unmatched} file bones skipped" if unmatched else ""))
+        groups, failed, other_counts = {}, [], []
+        if self.armature != MATCH_BY_NAME:
+            chosen = bpy.data.objects.get(self.armature)
+            if not has_skeleton_record(chosen):
+                self.report({"ERROR"}, f"{self.armature} is not an armature made by the DoM model importer")
+                return {"CANCELLED"}
+            groups[chosen] = paths
+            other_counts = [os.path.basename(path) for path in paths if bsa_bone_count(path) != skeleton_bone_count(chosen)]
+        else:
+            selected = context.active_object if has_skeleton_record(context.active_object) else None
+            for path in paths:
+                armature, why = armature_for(path, armatures, selected)
+                if armature is None:
+                    failed.append((os.path.basename(path), why))
+                else:
+                    groups.setdefault(armature, []).append(path)
+
+        imported = []
+        for armature, group in groups.items():
+            done, not_read = import_files(armature, group, context.window_manager)
+            print(f"  onto {armature.name}:")
+            for name, frames, keyed, unmatched in done:
+                print(f"    {name}: {frames} frames on {keyed} bones" + (f", {unmatched} file bones skipped" if unmatched else ""))
+            imported.extend(done)
+            failed.extend(not_read)
         for name, reason in failed:
-            print(f"  {name}: not read ({reason})")
+            print(f"  {name}: not imported ({reason})")
         problems = failed or any(unmatched for *_rest, unmatched in imported)
-        self.report({"WARNING"} if problems else {"INFO"}, summary(imported, failed, len(paths)))
+        text = summary(imported, failed, len(paths))
+        if other_counts:
+            problems = True
+            text += (f"; {len(other_counts)} made for a skeleton with another bone count than {self.armature} "
+                     f"(e.g. {other_counts[0]}): they may look wrong")
+        if len(groups) > 1 or self.armature == MATCH_BY_NAME:
+            text += "; onto " + ", ".join(armature.name for armature in groups) if groups else ""
+        self.report({"WARNING"} if problems else {"INFO"}, text)
         return {"FINISHED"} if imported else {"CANCELLED"}
 
 

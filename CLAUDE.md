@@ -6,9 +6,11 @@ Branch `dom`. `skyfallen_import/` is the original upstream add-on (Blender 2.93)
 
 ## The two add-ons
 
-- **`DOM_model_importer_and_exporter/`**: File > Import of `.bms` (static) and `.bma` (skinned) models, every version 4.2 to 4.8. The import's "Animations" box also loads the model's `.bsa` files. File > Export has the static `.bms` exporter (`export_geometry.py`) and **"DoM Model and Animations (.bma + .bsa)"** (`export_model.py`): `.bma` 4.5 + `.vmsp` + every action as `<model>_<action>.bsa`.
+- **`DOM_model_importer_and_exporter/`**: File > Import of `.bms` (static) and `.bma` (skinned) models, every version 4.2 to 4.8. The import's "Animations" box (on by default) also loads the model's `.bsa` files. File > Export:
+  - **"DoM Model (.bms / .bma + .bsa)"** (`export_dom.py`, the main one): nothing needs selecting. Meshes an armature moves become a `.bma` 4.5 + `.vmsp` + every action as `<model>_<action>.bsa` (`export_model.py`); meshes no armature moves become a static `.bms` 4.4 + `.vmsp` (`export_geometry.export_static`). Options: "Selected only" (off: every visible mesh and armature), "Export as one model" (on: all into the named file, one armature at most and no mixing; off: one file per armature / plain mesh, named after the object), "Animations" (on).
+  - The two older entries ("... selected meshes", "... selected armature") work on the selection; kept for files and scripts made with them.
   - `skyfallen.py` reads the files, `import_geometry.py` builds the Blender objects, `export_model.py` writes skinned models.
-- **`dom_anim_import/`**: imports `.bsa` animations onto an armature made by the model importer (many files at once) and writes `.bsa` (`write_bsa`).
+- **`dom_anim_import/`**: imports `.bsa` animations (many files at once) and writes `.bsa` (`write_bsa`). Its "Armature" choice defaults to "(match by name)": each file goes to the armature whose model name it starts with (`zoltar_attack01.bsa` -> the `zoltar_stay.bma` armature, longest name wins, same bone count), else to the selected armature when its bones fit; or every file onto one armature picked by hand. Bone counts alone do not tell skeletons apart (gorilla and zoltar both have 22).
 
 Both are linked (junctions) into `%APPDATA%\Blender Foundation\Blender\5.0\scripts\addons`, so Blender always runs the code in this repo.
 

@@ -250,17 +250,25 @@ def collect_static(mesh_objects, material_map):
 
 
 def write(file, operation, context):
-    """Export selected mesh objects as BMS file"""
+    """Export the selected mesh objects as a BMS file (the old menu entry)"""
+    return write_meshes(file, operation.filepath, [obj for obj in context.selected_objects if obj.type == "MESH"])
+
+
+def export_static(filepath, mesh_objects):
+    """Writes the meshes as one .bms at filepath (with its .vmsp and textures). True when written."""
+    with open(filepath, "wb") as file:
+        return write_meshes(file, filepath, mesh_objects)
+
+
+def write_meshes(file, filepath, mesh_objects):
+    """Export these mesh objects as one BMS file, its .vmsp beside it and their textures"""
     print("\n" + "=" * 70)
     print("SKYFALLEN EXPORT STARTED")
     print("=" * 70)
-    print(f"Exporting to: {operation.filepath}")
-
-    # Get selected mesh objects
-    mesh_objects = [obj for obj in context.selected_objects if obj.type == "MESH"]
+    print(f"Exporting to: {filepath}")
 
     if not mesh_objects:
-        print("ERROR: No mesh objects selected!")
+        print("ERROR: No mesh objects to export!")
         return False
 
     print(f"Found {len(mesh_objects)} mesh object(s) to export")
@@ -379,17 +387,17 @@ def write(file, operation, context):
 
     # Export VMSP file
     # Handle filepath without extension correctly
-    if "." in operation.filepath:
-        base_path = operation.filepath.rsplit(".", 1)[0]
+    if "." in filepath:
+        base_path = filepath.rsplit(".", 1)[0]
     else:
-        base_path = operation.filepath
+        base_path = filepath
 
     vmsp_path = base_path + ".vmsp"
     print(f"Target VMSP path: {vmsp_path}")
     export_vmsp(vmsp_path, materials)
 
     # Export/copy DDS textures
-    export_textures(operation.filepath, materials)
+    export_textures(filepath, materials)
 
     return True
 

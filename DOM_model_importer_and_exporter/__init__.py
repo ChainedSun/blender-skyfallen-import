@@ -40,7 +40,7 @@ class ImportGeometry(Operator, ImportHelper):
         name="Animations",
         description="Also import the model's animations: every .bsa beside it named after it (zoltar_stay.bma: "
                     "zoltar_*.bsa) with as many bones as its skeleton, each as its own action (needs the DoM .bsa importer)",
-        default=False,
+        default=True,
     )
 
     def execute(self, context):
@@ -134,19 +134,67 @@ class ExportModel(Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class ExportDomModel(Operator, ExportHelper):
+    """Export Dawn of Magic models: meshes no armature moves as a static .bms, meshes an armature moves as a .bma
+    with every animation as a .bsa (nothing needs to be selected)"""
+    bl_idname = "export_scene.dom_model"
+    bl_label = "DoM Model (.bms / .bma + .bsa)"
+
+    filename_ext = ""          # .bms or .bma, set by what is exported
+    check_extension = None
+    filter_glob: StringProperty(default="*.bms;*.bma", options={"HIDDEN"})
+    selected_only: BoolProperty(
+        name="Selected only",
+        description="Only the selected meshes and armatures (off: every visible one in the scene)",
+        default=False,
+    )
+    one_model: BoolProperty(
+        name="Export as one model",
+        description="Everything into the one file named here (one armature at most). Off: one file per armature "
+                    "(.bma) and per plain mesh (.bms), each named after its object, in this folder",
+        default=True,
+    )
+    export_animations: BoolProperty(
+        name="Animations",
+        description="With a .bma, also write every action that moves its armature's bones as <model>_<action>.bsa beside it",
+        default=True,
+    )
+
+    def execute(self, context):
+        from . import export_dom
+        from .export_model import ExportError
+
+        try:
+            jobs = export_dom.plan(context, self.filepath, self.selected_only, self.one_model)
+            report, warnings = export_dom.run(context, jobs, self.export_animations)
+        except ExportError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        for line in report + warnings:
+            print("  " + line)
+        text = "; ".join(report)
+        if warnings:
+            text += f" ({len(warnings)} warnings: {warnings[0]}{' ...' if len(warnings) > 1 else ''}; the console lists them)"
+        self.report({"WARNING"} if warnings else {"INFO"}, text)
+        return {"FINISHED"}
+
+
 def menu_import_geometry(self, context):
     self.layout.operator(ImportGeometry.bl_idname, text=ImportGeometry.bl_label)
 
 
 def menu_export_geometry(self, context):
-    self.layout.operator(ExportGeometry.bl_idname, text=ExportGeometry.bl_label)
-    self.layout.operator(ExportModel.bl_idname, text=ExportModel.bl_label)
+    self.layout.operator(ExportDomModel.bl_idname, text=ExportDomModel.bl_label)
+    # The two older entries work on the selection (kept for files and scripts made with them).
+    self.layout.operator(ExportGeometry.bl_idname, text="Skyfallen Geometry (*.bms), selected meshes")
+    self.layout.operator(ExportModel.bl_idname, text="DoM Model and Animations (.bma + .bsa), selected armature")
 
 
 def register():
     bpy.utils.register_class(ImportGeometry)
     bpy.utils.register_class(ExportGeometry)
     bpy.utils.register_class(ExportModel)
+    bpy.utils.register_class(ExportDomModel)
     bpy.types.TOPBAR_MT_file_import.append(menu_import_geometry)
     bpy.types.TOPBAR_MT_file_export.append(menu_export_geometry)
 
@@ -155,6 +203,7 @@ def unregister():
     bpy.utils.unregister_class(ImportGeometry)
     bpy.utils.unregister_class(ExportGeometry)
     bpy.utils.unregister_class(ExportModel)
+    bpy.utils.unregister_class(ExportDomModel)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import_geometry)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export_geometry)
 
