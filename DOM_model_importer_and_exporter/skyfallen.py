@@ -178,12 +178,13 @@ class SFMaterial:
     def __init__(self, file, v_num=4005):
         self.kind = None
         self.params = {}
+        self.strings = None     # up to 4.5: the four strings after the texture
+        self.block = None       # up to 4.5: the 120 bytes of settings
         if v_num < 4006:
             self.name = read_string(file)
             self.texture = read_string(file)
-            for _ in range(4):
-                read_string(file)
-            read_struct('120s', file)
+            self.strings = [read_string(file) for _ in range(4)]
+            self.block = read_struct('120s', file)
         else:
             self.kind = read_string(file)
             self.name = read_string(file)

@@ -11,7 +11,54 @@ from .skyfallen import SFGeometry
 # (the inverse of the bone's stored matrix; 16 numbers row by row), in the file's own space like the
 # armature itself.
 BONE_INDEX = "dom_index"
+# What every imported material keeps for the exporter: the texture name the model gave (e.g. "goblin.tga"),
+# so a model whose texture file was not found still exports with its own name.
+MATERIAL_TEXTURE = "dom_texture"
+# Also kept for the skinned exporter (export_model.py), so a model goes back out as it came in: a material's
+# four strings and 120 bytes of settings (models up to 4.5), a bone's end as the file gives it (the bone's
+# tail may differ: a zero-length bone gets one), the model's .vmsp text (on the armature: attach points,
+# collision spheres, material blocks).
+MATERIAL_STRINGS = "dom_strings"
+MATERIAL_BLOCK = "dom_block"
+BONE_END = "dom_end"
+MODEL_VMSP = "dom_vmsp"
 BONE_REST = "dom_rest"
+
+
+def model_base(path):
+    """The name a model's animations start with: the file name without its extension and a closing
+    "_stay" (zoltar_stay.bma -> zoltar: zoltar_walk.bsa, zoltar_attack01.bsa ...)."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    return name[:-5] if name.lower().endswith("_stay") else name
+
+
+def animation_files(model_path, bone_count, bsa_bone_count):
+    """The .bsa files beside a model that belong to it: named <model base>_<anything>.bsa, not belonging to
+    a model of a longer name in the same folder (goblin_warrior_with_iron_stay.bma keeps its
+    goblin_warrior_with_iron_*.bsa from goblin_warrior), and with as many bones as the skeleton
+    (bsa_bone_count(path) reads a file's). Returns (paths, names of same-named files with another bone count)."""
+    folder = os.path.dirname(model_path)
+    base = model_base(model_path).lower()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return [], []
+    longer = {model_base(n).lower() for n in names if os.path.splitext(n)[1].lower() in (".bma", ".bms")}
+    longer = [other for other in longer if other.startswith(base + "_")]
+    found, other_bones = [], []
+    for name in sorted(names, key=str.lower):
+        stem, ext = os.path.splitext(name)
+        stem = stem.lower()
+        if ext.lower() != ".bsa" or not stem.startswith(base + "_"):
+            continue
+        if any(stem.startswith(other + "_") for other in longer):
+            continue
+        path = os.path.join(folder, name)
+        if bsa_bone_count(path) != bone_count:
+            other_bones.append(name)
+            continue
+        found.append(path)
+    return found, other_bones
 
 
 def file_rest_place(sf_bone):
@@ -415,6 +462,9 @@ def read(file, operation):
 
     print(f"\nLooking for VMSP file: {vmsp_path}")
     vmsp_materials = parse_vmsp_file(vmsp_path)
+    if root is not None and os.path.isfile(vmsp_path):
+        with open(vmsp_path, "r", encoding="cp1251", errors="replace") as vmsp_file:
+            root[MODEL_VMSP] = vmsp_file.read()
 
     if vmsp_materials:
         print(f"✓ Found VMSP file with {len(vmsp_materials)} material definitions")
@@ -442,6 +492,10 @@ def read(file, operation):
             f"\n--- Processing material {mat_index}: '{sf_mat.name}' (texture field: '{sf_mat.texture}') ---"
         )
         material = bpy.data.materials.new(sf_mat.name)
+        material[MATERIAL_TEXTURE] = sf_mat.texture or "none"
+        if sf_mat.block is not None:
+            material[MATERIAL_STRINGS] = list(sf_mat.strings)
+            material[MATERIAL_BLOCK] = sf_mat.block.hex()
 
         # Try to use VMSP data first
         material_loaded = False
@@ -543,6 +597,7 @@ def read(file, operation):
             bone = amt.bones[name]
             bone[BONE_INDEX] = sf_bone.id
             bone[BONE_REST] = [value for row in file_rest_place(sf_bone) for value in row]
+            bone[BONE_END] = list(sf_bone.pos_end)
 
     # One mesh for the whole model: one vertex for each of the file's vertices a triangle uses, one
     # material slot for each material the fragments use, the triangles in fragment order. A triangle
@@ -647,3 +702,4 @@ def read(file, operation):
     print("\nCheck the console output above for texture loading details.")
     print("If textures failed to load, ensure DDS addon is installed and enabled.")
     print("=" * 70 + "\n")
+    return root  # the armature (None for a static model)

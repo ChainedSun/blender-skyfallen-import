@@ -27,6 +27,65 @@ def write_header(header, count, file):
     write_struct("II", file, header_label, count)
 
 
+# Kept on a material by the importer (import_geometry.MATERIAL_TEXTURE): the texture name the model gave.
+MATERIAL_TEXTURE = "dom_texture"
+
+
+def dds_name(name):
+    """A texture file name as the game looks it up: .dds (the game reads a .tga or .psd name as .dds too)."""
+    base, ext = os.path.splitext(name)
+    return name if ext.lower() == ".dds" else base + ".dds"
+
+
+def without_blender_number(name):
+    """A name without the .001 Blender adds when a name is taken ("roof.003" -> "roof")."""
+    base, ext = os.path.splitext(name)
+    return base if len(ext) == 4 and ext[1:].isdigit() else name
+
+
+def image_file_name(image):
+    """An image's file name: from its file path, else its Blender name without the .001 Blender adds to
+    a second image of the same name."""
+    path = bpy.path.basename(image.filepath_raw or image.filepath or "")
+    if path:
+        return path
+    return without_blender_number(image.name)
+
+
+def same_texture(a, b):
+    """Two texture names for one texture: the same name without extension or the game's "_hi" (the
+    high-detail copy), any case (zoltar_stay.tga, zoltar_stay.dds, zoltar_stay_hi.dds)."""
+    def base(name):
+        stem = os.path.splitext(os.path.basename(name))[0].lower()
+        return stem[:-3] if stem.endswith("_hi") else stem
+    return base(a) == base(b)
+
+
+def material_texture(mat):
+    """The texture name a material exports with: the image feeding its base colour (else its first image),
+    else the name the imported model gave, else "none" (the game's own value for no texture). When the
+    image is the texture the imported model named, the model's own name is kept (zoltar_stay.tga)."""
+    if mat is None:
+        return "none"
+    kept = mat.get(MATERIAL_TEXTURE)
+    kept = kept if isinstance(kept, str) and kept else None
+    image = None
+    if mat.use_nodes and mat.node_tree:
+        images = [n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE" and n.image]
+        for node in images:
+            for output in node.outputs:
+                for link in output.links:
+                    socket = link.to_socket.name.lower()
+                    if image is None and ("base" in socket or "color" in socket):
+                        image = node.image
+        if image is None and images:
+            image = images[0].image
+    if image is not None:
+        name = dds_name(image_file_name(image))
+        return kept if kept and kept.lower() != "none" and same_texture(kept, name) else name
+    return kept or "none"
+
+
 def write_string(string, file):
     """Write string with length prefix and null terminator"""
     encoded = string.encode("cp1251")
@@ -66,12 +125,13 @@ def pack_normal(normal):
 
 
 def pack_vector(vector):
-    """Pack a generic vector to 4 bytes (no mirror flag)."""
+    """Pack a generic vector to 4 bytes (no mirror flag): each axis -1..1 as 0..255, rounded."""
     x, y, z = vector
 
-    px = int((x + 1) * 127.5) & 0xFF
-    py = int((y + 1) * 127.5) & 0xFF
-    pz = int((z + 1) * 127.5) & 0xFF
+    def byte(value):
+        return max(0, min(255, int(round((value + 1) * 127.5))))
+
+    px, py, pz = byte(x), byte(y), byte(z)
 
     packed = (0x00 << 24) | (px << 16) | (py << 8) | pz
     return packed
@@ -145,45 +205,12 @@ def write(file, operation, context):
     write_header("MeshMaterials", len(materials), file)
 
     for mat in materials:
-        if mat:
-            mat_name = mat.name if mat.name else "__noname"
-            # Try to find texture name from shader nodes
-            tex_name = "none"
-
-            # Helper to sanitize name
-            def clean_tex_name(name):
-                if not name.lower().endswith(".dds"):
-                    # Check if it's already a .dds name but perhaps with different case or .tga
-                    if name.lower().endswith(".tga"):
-                        return name.rsplit(".", 1)[0] + ".dds"
-                    if not name.lower().endswith(".dds"):
-                        return name.rsplit(".", 1)[0] + ".dds"
-                return name
-
-            if mat.use_nodes:
-                # 1. Try to find the specific Diffuse node
-                for node in mat.node_tree.nodes:
-                    if node.type == "TEX_IMAGE" and node.image:
-                        img_name = node.image.name
-                        for output in node.outputs:
-                            for link in output.links:
-                                socket_name = link.to_socket.name.lower()
-                                if "base" in socket_name or "color" in socket_name:
-                                    tex_name = clean_tex_name(img_name)
-                                    break
-                        if tex_name != "none":
-                            break
-
-                # 2. Fallback: take the first image if no specific diffuse connection found
-                if tex_name == "none":
-                    for node in mat.node_tree.nodes:
-                        if node.type == "TEX_IMAGE" and node.image:
-                            tex_name = clean_tex_name(node.image.name)
-                            break
-
-        else:
-            mat_name = "__noname"
-            tex_name = "none"
+        # The model's own name: several of the game's materials share one ("roof", which the game fades
+        # inside houses), and Blender numbers the repeats.
+        mat_name = without_blender_number(mat.name) if mat and mat.name else "__noname"
+        tex_name = material_texture(mat)
+        if tex_name == "none":
+            print(f"  NOTE: material '{mat_name}' has no texture (no image, and none from an import): written as \"none\"")
 
         write_string(mat_name, file)
         write_string(tex_name, file)
@@ -449,25 +476,23 @@ def export_vmsp(vmsp_path, materials):
                 # Determine material type based on what textures are present
                 has_specular = False
                 has_normal = False
-                diffuse_tex = "none"
+                diffuse_tex = material_texture(mat)
+                if diffuse_tex != "none":
+                    diffuse_tex = dds_name(diffuse_tex)
                 specular_tex = "none"
                 bump_tex = "none"
 
                 if mat.use_nodes:
                     for node in mat.node_tree.nodes:
                         if node.type == "TEX_IMAGE" and node.image:
-                            img_name = node.image.name
-                            if not img_name.lower().endswith(".dds"):
-                                # Check if it's already a .dds name but perhaps with different case
-                                if not img_name.lower().endswith(".dds"):
-                                    img_name = img_name.rsplit(".", 1)[0] + ".dds"
+                            img_name = dds_name(image_file_name(node.image))
 
                             # Try to determine texture type from node connections
                             for output in node.outputs:
                                 for link in output.links:
                                     socket_name = link.to_socket.name.lower()
                                     if "base" in socket_name or "color" in socket_name:
-                                        diffuse_tex = img_name
+                                        pass  # the diffuse: material_texture above
                                     elif (
                                         "rough" in socket_name
                                         or "specular" in socket_name
@@ -478,11 +503,6 @@ def export_vmsp(vmsp_path, materials):
                                         bump_tex = img_name
                                         has_normal = True
 
-                            # If not connected, assume first texture is diffuse
-                            if diffuse_tex == "none":
-                                has_any_links = any(out.links for out in node.outputs)
-                                if not has_any_links:
-                                    diffuse_tex = img_name
 
                 # Determine auxiliary textures
                 # Search for _glossness and _ebm variants if not found in nodes

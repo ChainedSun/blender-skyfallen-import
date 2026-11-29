@@ -1,0 +1,35 @@
+# blender-skyfallen-import: Dawn of Magic 2 models and animations in Blender
+
+Blender 5.0 add-ons that bring Dawn of Magic 2 models and animations into Blender and write them back in the game's formats. They serve the game mod in `I:\Development\VisualStudio\repos\D3D9` (its own CLAUDE.md; the file formats are explained in its `PLANNING.md`, section "Model formats").
+
+Branch `dom`. `skyfallen_import/` is the original upstream add-on (Blender 2.93), kept unchanged.
+
+## The two add-ons
+
+- **`DOM_model_importer_and_exporter/`**: File > Import of `.bms` (static) and `.bma` (skinned) models, every version 4.2 to 4.8. The import's "Animations" box also loads the model's `.bsa` files. File > Export has the static `.bms` exporter (`export_geometry.py`) and **"DoM Model and Animations (.bma + .bsa)"** (`export_model.py`): `.bma` 4.5 + `.vmsp` + every action as `<model>_<action>.bsa`.
+  - `skyfallen.py` reads the files, `import_geometry.py` builds the Blender objects, `export_model.py` writes skinned models.
+- **`dom_anim_import/`**: imports `.bsa` animations onto an armature made by the model importer (many files at once) and writes `.bsa` (`write_bsa`).
+
+Both are linked (junctions) into `%APPDATA%\Blender Foundation\Blender\5.0\scripts\addons`, so Blender always runs the code in this repo.
+
+## How they fit together
+
+- The model importer stores the game's data on what it makes, and the exporter and animation importer read it back: on bones `dom_index` (the bone's place in the file), `dom_rest`, `dom_end`; on materials `dom_texture`, `dom_strings`, `dom_block`; the `.vmsp` text on the armature (`dom_vmsp`). An armature imported before these existed must be imported again.
+- `.bsa` bones follow the `.bma` skeleton order, not Blender's tree order.
+- Game conventions the exporter must match (measured on zoltar): normals stored turned (−N) with 0xFF in the top byte; S = −bitangent, T = tangent; V flipped; positions ×512; ≤16 bones per fragment. **The static `.bms` exporter doesn't follow the normal convention yet.**
+- Blender 5.0: actions are "slotted" (set `action_slot` when assigning an action), and actions with no users are dropped on save (imported actions get a fake user).
+
+## Testing
+
+- Headless, with scripts kept in the scratchpad, never in this repo:
+  `"D:\Program Files\Blender Foundation\Blender 5.0\blender.exe" -b --factory-startup --python <script.py> -- <args>`
+  The script adds this repo to `sys.path`, imports and `register()`s both add-ons.
+- Game files to test with: extract them with `D3D9\Tools\bm-extract\bmextract.py`. Proven references: a zoltar round trip (skeleton, materials, vertices, all 31 animations identical) and a Blender-made rig with more than 16 bones.
+- In the game: put the exported `.bma`, `.vmsp` and `.bsa` files in a test folder under `<game>\mods\LooseFiles` (a loose `.bsa` plays instead of the game's `.bca`), test through the D3D9 command channel under that repo's rules, then delete the test folder.
+
+## Rules
+
+- Commit only when the user asks; never push. End messages with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- **`PROJECT_CONTEXT.md` and `zoltar_attack01.txt` are the user's** (untracked): never commit, edit or delete them.
+- Line endings: files in `DOM_model_importer_and_exporter/` are CRLF; `dom_anim_import/__init__.py` is LF.
+- Present options and a recommendation, then stop; build only on an explicit go-ahead. Plain words when explaining.
