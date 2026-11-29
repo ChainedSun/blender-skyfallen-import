@@ -14,7 +14,7 @@ What is written (the layout 613 of the game's skinned models have, read by skyfa
     - Fragments: triangles of one material using at most 16 bones (more bones: more fragments). Vertices
       belong to one fragment; each has up to 4 bones (the strongest, weights summing to 255).
     - Vertices: position x 512 in shorts (with its scale, 512, unless the model reaches past 64 units),
-      normal and two tangents packed (game_vector), UV, bones, weights.
+      normal and two tangents packed (export_geometry.write_normal_and_tangents), UV, bones, weights.
     - Indices: 16 bits over all the model's vertices, so 65,535 vertices at most.
     - Materials: name, texture (export_geometry.material_texture), the imported model's four strings and 120
       bytes when it had them, else "none" and the settings most of the game's models have.
@@ -29,7 +29,6 @@ import os
 import re
 
 import bpy
-from bpy_extras.io_utils import axis_conversion
 from mathutils import Matrix, Vector
 
 from . import export_geometry as geometry_out
@@ -59,11 +58,6 @@ DEFAULT_ATTACH = ("bip01 l hand", "bip01 r hand", "bip01 head", "bip01 l forearm
 
 class ExportError(Exception):
     """Something that stops the export, said for the person exporting."""
-
-
-def game_from_world():
-    """Blender's world space to the game's model space (Y up): the importer's turn, taken off."""
-    return axis_conversion(from_forward="Z", from_up="Y").to_4x4().inverted()
 
 
 def rigid(matrix):
@@ -125,7 +119,7 @@ def bone_rest_local(bone):
 
 def build_skeleton(armature, warnings):
     """The exported bones in the file's order, each with its parent's place in that order."""
-    to_game = game_from_world() @ armature.matrix_world
+    to_game = geometry_out.game_from_world() @ armature.matrix_world
     deform = [b for b in armature.data.bones if b.use_deform]
     if not deform:
         raise ExportError("The armature has no deform bones")
@@ -243,7 +237,7 @@ def vertex_weights(vertex, group_names, group_bone, fallback):
 def collect_triangles(meshes, armature, bones, materials, depsgraph, warnings):
     """Every triangle of the meshes, in the game's space: (material number, three corners), a corner being
     (position, normal, uv, [(bone, weight byte)]), plus the triangle's tangent and bitangent."""
-    to_game = game_from_world()
+    to_game = geometry_out.game_from_world()
     group_bone = bone_for_group(armature, bones)
     triangles = []
     unweighted = 0
@@ -275,15 +269,7 @@ def collect_triangles(meshes, armature, bones, materials, depsgraph, warnings):
                     uv = tuple(uv_layer.data[loop_index].uv) if uv_layer else (0.0, 0.0)
                     corners.append((position, normal, uv, weights[vertex_index], (obj.name, vertex_index)))
                 (p0, _n0, uv0, _w0, _k0), (p1, _n1, uv1, _w1, _k1), (p2, _n2, uv2, _w2, _k2) = corners
-                edge1, edge2 = p1 - p0, p2 - p0
-                du1, dv1 = uv1[0] - uv0[0], uv1[1] - uv0[1]
-                du2, dv2 = uv2[0] - uv0[0], uv2[1] - uv0[1]
-                denominator = du1 * dv2 - du2 * dv1
-                if abs(denominator) > 1e-12:
-                    tangent = (edge1 * dv2 - edge2 * dv1) / denominator
-                    bitangent = (edge2 * du1 - edge1 * du2) / denominator
-                else:
-                    tangent, bitangent = Vector((1, 0, 0)), Vector((0, 1, 0))
+                tangent, bitangent = geometry_out.triangle_tangents(p0, p1, p2, uv0, uv1, uv2)
                 triangles.append((material_number, corners, tangent, bitangent))
         finally:
             evaluated.to_mesh_clear()
@@ -349,25 +335,6 @@ def build_fragments(triangles, warnings):
     return fragments, vertices
 
 
-def game_vector(vector):
-    """A unit vector packed as the game's models store their normals and tangents: x, y, z as bytes and
-    255 in the top byte (every vertex of the game's models; the importer reads that byte as "turned")."""
-    return geometry_out.pack_vector(vector) | 0xFF000000
-
-
-def orthonormal(normal, tangent, bitangent):
-    """Tangent and bitangent at right angles to the normal (Gram-Schmidt), unit length."""
-    t = tangent - normal * normal.dot(tangent)
-    if t.length < 1e-8:
-        t = normal.orthogonal()
-    t.normalize()
-    b = bitangent - normal * normal.dot(bitangent) - t * t.dot(bitangent)
-    if b.length < 1e-8:
-        b = normal.cross(t)
-    b.normalize()
-    return t, b
-
-
 # ---------------------------------------------------------------------------------------------- writing
 def write_material(file, material):
     write = geometry_out.write_string
@@ -429,14 +396,7 @@ def write_bma(path, bones, materials, fragments, vertices):
             reach = max(abs(position.x), abs(position.y), abs(position.z))
             scale = POSITION_SCALE if reach * POSITION_SCALE <= SHORT_MAX else max(1, int(SHORT_MAX / reach))
             w("4h", file, *(int(round(c * scale)) for c in position), scale)
-            # As the game's models have them (measured against zoltar_stay.bma): the normal turned (the
-            # importer turns it back), then the texture's V direction (the game counts V downwards, so
-            # Blender's bitangent turned), then its U direction (the tangent).
-            normal = vertex["normal"]
-            tangent, bitangent = orthonormal(normal, vertex["tangent"], vertex["bitangent"])
-            w("I", file, game_vector(-normal))
-            w("I", file, game_vector(-bitangent))
-            w("I", file, game_vector(tangent))
+            geometry_out.write_normal_and_tangents(file, vertex["normal"], vertex["tangent"], vertex["bitangent"])
             u, v = vertex["uv"]
             w("2h", file, max(-32768, min(32767, int(round(u * 2048)))), max(-32768, min(32767, int(round((1.0 - v) * 2048)))))
             local = {bone: n for n, bone in enumerate(vertex["fragment"].bones)}
@@ -547,7 +507,7 @@ def sample_action(context, armature, bones, action):
     data.action = action
     if hasattr(data, "action_slot") and data.action_slot is None and len(getattr(action, "slots", [])):
         data.action_slot = action.slots[0]
-    to_game = game_from_world() @ armature.matrix_world
+    to_game = geometry_out.game_from_world() @ armature.matrix_world
     start, end = action.frame_range
     frames = []
     scene = context.scene

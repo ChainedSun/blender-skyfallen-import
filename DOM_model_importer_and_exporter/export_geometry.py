@@ -1,6 +1,5 @@
 import struct
 import bpy
-import bmesh
 import os
 import mathutils
 from bpy_extras.io_utils import axis_conversion
@@ -99,31 +98,6 @@ def write_vector(vec, file):
     write_struct("fff", file, vec[0], vec[1], vec[2])
 
 
-def pack_normal(normal):
-    """Pack normal vector to 4 bytes"""
-    x, y, z = normal
-
-    # Determine if we need to mirror
-    mirror = False
-    if x < 0 or y < 0 or z < 0:
-        # Check if mirroring would help
-        if abs(-x) + abs(-y) + abs(-z) < abs(x) + abs(y) + abs(z):
-            mirror = True
-            x, y, z = -x, -y, -z
-
-    # Pack to bytes (0-255 range)
-    px = int((x + 1) * 127.5) & 0xFF
-    py = int((y + 1) * 127.5) & 0xFF
-    pz = int((z + 1) * 127.5) & 0xFF
-
-    # Set mirror flag in highest byte
-    mirror_byte = 0xFF if mirror else 0x00
-
-    # Combine into 32-bit integer
-    packed = (mirror_byte << 24) | (px << 16) | (py << 8) | pz
-    return packed
-
-
 def pack_vector(vector):
     """Pack a generic vector to 4 bytes (no mirror flag): each axis -1..1 as 0..255, rounded."""
     x, y, z = vector
@@ -137,23 +111,142 @@ def pack_vector(vector):
     return packed
 
 
-def pack_position(pos, scale):
-    """Pack position as 3 shorts plus scale short (for packed format)."""
+# ------------------------------------------------- shared by both exporters (this one and export_model)
+def game_from_world():
+    """Blender's world space to the game's model space (Y up): the importer's turn, taken off."""
+    return axis_conversion(from_forward="Z", from_up="Y").to_4x4().inverted()
 
-    def to_short(v):
-        # Inverse of: (val - 0.5) * 2 / scale - 1
-        val = ((v + 1.0) * scale / 2.0) + 0.5
-        if val < 0:
-            val = 0
-        if val > scale:
-            val = scale
-        return int(round(val))
 
-    x = to_short(pos[0])
-    y = to_short(pos[1])
-    z = to_short(pos[2])
-    s = int(scale)
-    return x, y, z, s
+def game_vector(vector):
+    """A unit vector packed as the game's models store their normals and tangents: x, y, z as bytes and
+    255 in the top byte (every vertex of the game's models; the importer reads that byte as "turned")."""
+    return pack_vector(vector) | 0xFF000000
+
+
+def orthonormal(normal, tangent, bitangent):
+    """Tangent and bitangent at right angles to the normal (Gram-Schmidt), unit length."""
+    t = tangent - normal * normal.dot(tangent)
+    if t.length < 1e-8:
+        t = normal.orthogonal()
+    t.normalize()
+    b = bitangent - normal * normal.dot(bitangent) - t * t.dot(bitangent)
+    if b.length < 1e-8:
+        b = normal.cross(t)
+    b.normalize()
+    return t, b
+
+
+def triangle_tangents(p0, p1, p2, uv0, uv1, uv2):
+    """A triangle's tangent (the direction the texture's U grows) and bitangent (V, as Blender counts it,
+    upwards), not normalised: a vertex adds up those of its triangles."""
+    edge1, edge2 = p1 - p0, p2 - p0
+    du1, dv1 = uv1[0] - uv0[0], uv1[1] - uv0[1]
+    du2, dv2 = uv2[0] - uv0[0], uv2[1] - uv0[1]
+    denominator = du1 * dv2 - du2 * dv1
+    if abs(denominator) > 1e-12:
+        return (edge1 * dv2 - edge2 * dv1) / denominator, (edge2 * du1 - edge1 * du2) / denominator
+    return mathutils.Vector((1, 0, 0)), mathutils.Vector((0, 1, 0))
+
+
+def write_normal_and_tangents(file, normal, tangent, bitangent):
+    """A vertex's normal and two tangents as every model of the game has them (measured on zoltar_stay.bma
+    and 23 static models, 4.2 to 4.7): the normal turned (the importer turns it back), then the texture's
+    V direction (the game counts V downwards, so Blender's bitangent turned), then its U direction (the
+    tangent); 255 in the top byte of all three. `tangent` and `bitangent` are the sums of the vertex's
+    triangles (triangle_tangents)."""
+    tangent, bitangent = orthonormal(normal, tangent, bitangent)
+    write_struct("I", file, game_vector(-normal))
+    write_struct("I", file, game_vector(-bitangent))
+    write_struct("I", file, game_vector(tangent))
+
+
+# --------------------------------------------------------------------------------- static positions
+# A static model's packed position (the game's reader, and skyfallen.SFVertex): value = (short - 0.5) x 2 /
+# scale - 1, so short = (value + 1) x scale / 2 + 0.5, any short. The scale is 512 unless the mesh header
+# has bit 29 and a float after it (the game's bigger 4.7 models: 1971.8, 3462.0). The fourth short is 0
+# in every static model of the game.
+STATIC_SCALE = 512
+SCALED_FLAG = 1 << 29
+SHORT_MIN, SHORT_MAX = -32768, 32767
+
+
+def static_scale(positions):
+    """The scale the positions are stored with, and whether the header must carry it: 512 (most of the
+    game's static models) when every position fits in a short with it, else the largest scale that fits
+    (a model reaching past about 127 units, or below -129)."""
+    low = min((min(p) for p in positions), default=0.0)
+    high = max((max(p) for p in positions), default=0.0)
+
+    def fits(scale):
+        return (low + 1) * scale / 2 + 0.5 >= SHORT_MIN and (high + 1) * scale / 2 + 0.5 <= SHORT_MAX
+
+    if fits(STATIC_SCALE):
+        return STATIC_SCALE, False
+    limits = []
+    if high + 1 > 0:
+        limits.append(2 * (SHORT_MAX - 0.5) / (high + 1))
+    if low + 1 < 0:
+        limits.append(2 * (SHORT_MIN - 0.5) / (low + 1))
+    return min(limits) * 0.9999, True
+
+
+def static_short(value, scale):
+    """One axis of a static position as the stored short (static_scale chose a scale it fits)."""
+    return max(SHORT_MIN, min(SHORT_MAX, int(round((value + 1) * scale / 2 + 0.5))))
+
+
+MAX_STATIC_VERTICES = 65535      # the indices are 16 bits over all the model's vertices (4.4 has no vertex offset)
+
+
+def collect_static(mesh_objects, material_map):
+    """The selected meshes in the game's space, as fragments (one per material, in material order) and
+    vertices. A vertex is one corner position with one UV and one normal: Blender's corner normals, so
+    sharp edges and flat faces stay sharp. Triangles keep Blender's corner order (as the game's models and
+    the skinned exporter have them)."""
+    to_game = game_from_world()
+    by_material = {}
+    vertices = []
+    keys = {}
+    for obj in mesh_objects:
+        matrix = to_game @ obj.matrix_world
+        normal_matrix = matrix.to_3x3().inverted().transposed()
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        corner_normals = mesh.corner_normals
+        uv_layer = mesh.uv_layers.active
+        for tri in mesh.loop_triangles:
+            slot = obj.material_slots[tri.material_index].material if tri.material_index < len(obj.material_slots) else None
+            material = material_map.get(slot, 0)
+            corners = []
+            for loop_index, vertex_index in zip(tri.loops, tri.vertices):
+                position = matrix @ mesh.vertices[vertex_index].co
+                normal = (normal_matrix @ corner_normals[loop_index].vector).normalized()
+                uv = tuple(uv_layer.data[loop_index].uv) if uv_layer else (0.0, 0.0)
+                corners.append((position, normal, uv, (obj.name, vertex_index)))
+            tangent, bitangent = triangle_tangents(corners[0][0], corners[1][0], corners[2][0],
+                                                   corners[0][2], corners[1][2], corners[2][2])
+            numbers = []
+            for position, normal, uv, source in corners:
+                # One vertex per material too: a fragment's triangles use its own vertices.
+                key = (material, source, round(uv[0], 5), round(uv[1], 5),
+                       round(normal.x, 4), round(normal.y, 4), round(normal.z, 4))
+                number = keys.get(key)
+                if number is None:
+                    number = len(vertices)
+                    keys[key] = number
+                    vertices.append({"pos": position, "normal": normal, "uv": uv,
+                                     "tangent": mathutils.Vector(), "bitangent": mathutils.Vector()})
+                vertices[number]["tangent"] += tangent
+                vertices[number]["bitangent"] += bitangent
+                numbers.append(number)
+            by_material.setdefault(material, []).append(numbers)
+        print(f"  Object '{obj.name}': {len(mesh.loop_triangles)} triangles")
+    fragments = []
+    faces = []
+    for material in sorted(by_material):
+        fragments.append({"mat_id": material, "face_offset": len(faces), "face_count": len(by_material[material])})
+        faces.extend(by_material[material])
+    return fragments, vertices, faces
 
 
 def write(file, operation, context):
@@ -172,19 +265,6 @@ def write(file, operation, context):
 
     print(f"Found {len(mesh_objects)} mesh object(s) to export")
 
-    # Write version header (4.4)
-    write_struct("2H", file, 4, 4)  # minor=4, major=4
-
-    # Write mesh format header (static, not skinned, not tiled, not stripped)
-    flags = 0  # All flags off for simple static mesh
-    header_label = calc_label("MeshHeader")
-    write_struct("II", file, header_label, flags)
-
-    # No scale flag, use default scale
-    # (scale is written only if bit 29 is set)
-
-    # No bones (static mesh)
-
     # Collect materials
     materials = []
     material_map = {}  # Blender material -> index
@@ -198,6 +278,22 @@ def write(file, operation, context):
     if not materials:
         # Add dummy material
         materials.append(None)
+
+    fragments, all_vertices, all_faces = collect_static(mesh_objects, material_map)
+    if len(all_vertices) > MAX_STATIC_VERTICES:
+        print(f"ERROR: the model has {len(all_vertices)} vertices; a .bms 4.4 holds {MAX_STATIC_VERTICES}")
+        return False
+    scale, scaled = static_scale([v["pos"] for v in all_vertices])
+
+    # Write version header (4.4)
+    write_struct("2H", file, 4, 4)  # minor=4, major=4
+
+    # Mesh format header: static, not tiled, not stripped; bit 29 + the scale when 512 is too small
+    header_label = calc_label("MeshHeader")
+    write_struct("II", file, header_label, SCALED_FLAG if scaled else 0)
+    if scaled:
+        write_struct("f", file, scale)
+        print(f"  The model reaches past what scale 512 holds: positions stored with scale {scale:.1f}")
 
     print(f"Exporting {len(materials)} material(s)")
 
@@ -224,160 +320,6 @@ def write(file, operation, context):
 
         print(f"  Material: {mat_name}, texture: {tex_name} (BMS header)")
 
-    # Collect all geometry
-    all_vertices = []
-    all_faces = []
-    fragments = []
-
-    vertex_offset = 0
-    face_offset = 0
-
-    for obj in mesh_objects:
-        # Apply world transform and axis conversion
-        matrix = (
-            obj.matrix_world
-            @ axis_conversion(from_forward="Z", from_up="Y").to_4x4().inverted()
-        )
-
-        # Get mesh data
-        mesh = obj.data
-
-        # Create BMesh for easier access
-        bm = bmesh.new()
-        bm.from_mesh(mesh)
-
-        # Triangulate mesh
-        bmesh.ops.triangulate(bm, faces=bm.faces[:])
-
-        bm.normal_update()
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-
-        # Ensure we have UV layer
-        uv_layer = bm.loops.layers.uv.active
-        if not uv_layer:
-            uv_layer = bm.loops.layers.uv.new()
-
-        # Get material index
-        mat_index = 0
-        if obj.material_slots and obj.material_slots[0].material:
-            mat_index = material_map.get(obj.material_slots[0].material, 0)
-
-        # Collect unique vertices and faces for this fragment
-        frag_vertices = []
-        frag_faces = []
-        vert_map = {}  # (vert, uv, normal) -> our index
-        tangent_accum = {}
-        bitangent_accum = {}
-
-        for face in bm.faces:
-            if len(face.verts) != 3:
-                print(f"  Warning: Skipping non-triangular face")
-                continue
-
-            face_indices = []
-            # Compute face tangent/bitangent
-            loops = face.loops
-            p0 = matrix @ loops[0].vert.co
-            p1 = matrix @ loops[1].vert.co
-            p2 = matrix @ loops[2].vert.co
-
-            uv0 = loops[0][uv_layer].uv if uv_layer else (0.0, 0.0)
-            uv1 = loops[1][uv_layer].uv if uv_layer else (0.0, 0.0)
-            uv2 = loops[2][uv_layer].uv if uv_layer else (0.0, 0.0)
-
-            edge1 = p1 - p0
-            edge2 = p2 - p0
-            duv1 = mathutils.Vector((uv1[0] - uv0[0], uv1[1] - uv0[1]))
-            duv2 = mathutils.Vector((uv2[0] - uv0[0], uv2[1] - uv0[1]))
-
-            denom = duv1.x * duv2.y - duv2.x * duv1.y
-            if denom != 0.0:
-                f = 1.0 / denom
-                tangent = (edge1 * duv2.y - edge2 * duv1.y) * f
-                bitangent = (edge2 * duv1.x - edge1 * duv2.x) * f
-            else:
-                tangent = mathutils.Vector((1.0, 0.0, 0.0))
-                bitangent = mathutils.Vector((0.0, 1.0, 0.0))
-
-            for loop in loops:
-                vert = loop.vert
-
-                # Transform vertex
-                co = matrix @ vert.co
-                loop_normal = (
-                    loop.normal if hasattr(loop, "normal") else loop.vert.normal
-                )
-                normal = matrix.to_3x3() @ loop_normal
-                normal.normalize()
-
-                # Get UV
-                uv = loop[uv_layer].uv if uv_layer else (0.0, 0.0)
-
-                key = (
-                    vert,
-                    round(uv[0], 6),
-                    round(uv[1], 6),
-                    round(normal[0], 6),
-                    round(normal[1], 6),
-                    round(normal[2], 6),
-                )
-
-                if key not in vert_map:
-                    vert_map[key] = len(frag_vertices)
-                    frag_vertices.append({"pos": co, "normal": normal, "uv": uv})
-                    tangent_accum[key] = mathutils.Vector((0.0, 0.0, 0.0))
-                    bitangent_accum[key] = mathutils.Vector((0.0, 0.0, 0.0))
-
-                tangent_accum[key] += tangent
-                bitangent_accum[key] += bitangent
-
-                face_indices.append(vert_map[key])
-
-            frag_faces.append(face_indices)
-
-        # Finalize tangents/bitangents
-        for key, idx in vert_map.items():
-            normal = frag_vertices[idx]["normal"]
-            t = tangent_accum[key]
-            if t.length > 0:
-                # Orthonormalize tangent to normal
-                n = mathutils.Vector(normal)
-                t = t - n * n.dot(t)
-                t.normalize()
-            else:
-                t = mathutils.Vector((1.0, 0.0, 0.0))
-
-            b = n.cross(t)
-            if b.length == 0:
-                b = mathutils.Vector((0.0, 1.0, 0.0))
-
-            frag_vertices[idx]["tangent"] = t
-            frag_vertices[idx]["bitangent"] = b
-
-        bm.free()
-
-        # Add fragment info
-        fragments.append(
-            {
-                "mat_id": mat_index,
-                "vertex_offset": vertex_offset,
-                "vertex_count": len(frag_vertices),
-                "face_offset": face_offset,
-                "face_count": len(frag_faces),
-            }
-        )
-
-        all_vertices.extend(frag_vertices)
-        all_faces.extend(frag_faces)
-
-        vertex_offset += len(frag_vertices)
-        face_offset += len(frag_faces)
-
-        print(
-            f"  Object '{obj.name}': {len(frag_vertices)} verts, {len(frag_faces)} faces, material {mat_index}"
-        )
-
     # Write fragments
     write_header("MeshFragmentsStatic", len(fragments), file)
 
@@ -398,19 +340,11 @@ def write(file, operation, context):
     write_header("MeshVerticesStatic", len(all_vertices), file)
 
     for vert in all_vertices:
-        # Write position (packed shorts + scale short)
-        px, py, pz, ps = pack_position(vert["pos"], 512)
-        write_struct("hhhh", file, px, py, pz, ps)
+        # Position: three packed shorts, then 0 (as the game's static models have it)
+        write_struct("hhhh", file, *(static_short(c, scale) for c in vert["pos"]), 0)
 
-        # Write normal (packed)
-        packed_normal = pack_normal(vert["normal"])
-        write_struct("I", file, packed_normal)
-
-        # Write tangent/bitangent (packed)
-        packed_tangent = pack_vector(vert.get("tangent", (1.0, 0.0, 0.0)))
-        packed_bitangent = pack_vector(vert.get("bitangent", (0.0, 1.0, 0.0)))
-        write_struct("I", file, packed_tangent)
-        write_struct("I", file, packed_bitangent)
+        # Normal and the two tangents, the game's way
+        write_normal_and_tangents(file, vert["normal"], vert["tangent"], vert["bitangent"])
 
         # Write UV (as shorts * 2048)
         # Fix overflow: UVs must fit in signed short (-32768 to 32767)
@@ -434,9 +368,8 @@ def write(file, operation, context):
     write_header("MeshIndices", total_indices, file)
 
     for face in all_faces:
-        # Write as shorts (3 indices per face)
-        # Flip winding order: (0, 2, 1) instead of (0, 1, 2)
-        write_struct("hhh", file, face[0], face[2], face[1])
+        # 16 bits each, in Blender's corner order (the game's own winding)
+        write_struct("3H", file, *face)
 
     print("\n" + "=" * 70)
     print("BMS EXPORT COMPLETE")

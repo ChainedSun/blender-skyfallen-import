@@ -16,7 +16,7 @@ Both are linked (junctions) into `%APPDATA%\Blender Foundation\Blender\5.0\scrip
 
 - The model importer stores the game's data on what it makes, and the exporter and animation importer read it back: on bones `dom_index` (the bone's place in the file), `dom_rest`, `dom_end`; on materials `dom_texture`, `dom_strings`, `dom_block`; the `.vmsp` text on the armature (`dom_vmsp`). An armature imported before these existed must be imported again.
 - `.bsa` bones follow the `.bma` skeleton order, not Blender's tree order.
-- Game conventions the exporter must match (measured on zoltar): normals stored turned (−N) with 0xFF in the top byte; S = −bitangent, T = tangent; V flipped; positions ×512; ≤16 bones per fragment. **The static `.bms` exporter doesn't follow the normal convention yet.**
+- Game conventions both exporters match (measured on zoltar and 23 static models): normals stored turned (−N) with 0xFF in the top byte; S = −bitangent, T = tangent (`export_geometry.write_normal_and_tangents`, shared); triangles in Blender's corner order; V flipped; skinned positions ×512 per vertex; static positions `(v + 1) × scale / 2 + 0.5` with scale 512 (or header bit 29 + a float when the model is too big), fourth short 0; ≤16 bones per fragment.
 - Blender 5.0: actions are "slotted" (set `action_slot` when assigning an action), and actions with no users are dropped on save (imported actions get a fake user).
 
 ## Testing
