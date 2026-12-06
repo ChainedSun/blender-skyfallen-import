@@ -4,15 +4,16 @@ Blender 5.0 add-ons that bring Dawn of Magic 2 models and animations into Blende
 
 Branch `dom`. `skyfallen_import/` is the original upstream add-on (Blender 2.93), kept unchanged.
 
-## The two add-ons
+## The three add-ons
 
 - **`DOM_model_importer_and_exporter/`**: File > Import of `.bms` (static) and `.bma` (skinned) models, every version 4.2 to 4.8. The import's "Animations" box (on by default) also loads the model's `.bsa` files. File > Export:
   - **"DoM Model (.bms / .bma + .bsa)"** (`export_dom.py`, the main one): nothing needs selecting. Meshes an armature moves become a `.bma` 4.5 + `.vmsp` + every action as `<model>_<action>.bsa` (`export_model.py`); meshes no armature moves become a static `.bms` 4.4 + `.vmsp` (`export_geometry.export_static`). Options: "Selected only" (off: every visible mesh and armature), "Export as one model" (on: all into the named file, one armature at most and no mixing; off: one file per armature / plain mesh, named after the object), "Animations" (on).
   - The two older entries ("... selected meshes", "... selected armature") work on the selection; kept for files and scripts made with them.
   - `skyfallen.py` reads the files, `import_geometry.py` builds the Blender objects, `export_model.py` writes skinned models.
 - **`dom_anim_import/`**: imports `.bsa` animations (many files at once) and writes `.bsa` (`write_bsa`). Its "Armature" choice defaults to "(match by name)": each file goes to the armature whose model name it starts with (`zoltar_attack01.bsa` -> the `zoltar_stay.bma` armature, longest name wins, same bone count), else to the selected armature when its bones fit; or every file onto one armature picked by hand. Bone counts alone do not tell skeletons apart (gorilla and zoltar both have 22).
+- **`dom_material/`**: for the mod's own renderer (DomRenderer: `.glb` models, `.dmat` materials, `.hlsl` shaders; DOM-SecondDawn's `own-materials.h`, `own-shaders.h`, `own-models.h`), not the game's own formats, so a separate add-on. Material Properties > "DoM material": shader (from the game's `mods\DomRenderer\shaders` and an extra folder in the preferences; the game folder is found by itself), blend, cull, pass, depth write, fog, cutout, the shader's `// param` / `// texture` lines as fields ("default" toggle = not written), "Read from .dmat", "Write .dmat" (this material / selection / scene), "Viewport preview", "Export to game" (`.glb` + the `.dmat` of its materials; also File > Export). Settings live in `material.dom`. `dmat.py` mirrors the mod's readers without bpy (`own-shaders.cpp ParseDeclarations`, `own-materials-text.h`); keep it in step when the mod's format changes. A `.dmat` the panel did not write, or one edited by hand since (the CRC in its first line no longer matches), is never replaced silently: kept as `.bak`, or left with "Leave them". glTF options: `export.EXPORT_OPTIONS` (why each one: the top of `export.py`).
 
-Both are linked (junctions) into `%APPDATA%\Blender Foundation\Blender\5.0\scripts\addons`, so Blender always runs the code in this repo.
+All three are linked (junctions) into `%APPDATA%\Blender Foundation\Blender\5.0\scripts\addons`, so Blender always runs the code in this repo (`dom_material` needs its junction made once, then enabling in Preferences > Add-ons).
 
 ## How they fit together
 
