@@ -20,7 +20,7 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
-from . import dmat, export, folders, preview, props, writing
+from . import bake, dmat, export, folders, preview, props, writing
 
 bl_info = {
     "name": "DoM material (DomRenderer)",
@@ -390,6 +390,7 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Material.dom = PointerProperty(type=props.DomMaterial)
+    bake.register()
     bpy.types.Scene.dom_model_name = StringProperty(
         name="Model name", description="The model's file name for Export to game: mods\\DomRenderer\\models\\"
                                        "<name>.glb (empty: the active object's name)")
@@ -399,6 +400,7 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     del bpy.types.Scene.dom_model_name
+    bake.unregister()
     del bpy.types.Material.dom
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
