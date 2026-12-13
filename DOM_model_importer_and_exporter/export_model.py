@@ -440,16 +440,32 @@ def vmsp_text(armature, materials, bones, triangles):
     by_name = {}
     for block in blocks:
         found = re.search(r'name\s*=\s*"([^"]*)"', block)
-        by_name.setdefault(found.group(1) if found else "", block)
+        by_name.setdefault((found.group(1) if found else "").lower(), []).append(block)   # the .vmsp writes names in lower case, the .bma in capitals
+    # Two materials can share a name (the Light wings' glow layer: LWING12 twice, Blender calls the second LWING12.001);
+    # the n-th material of a name takes the n-th block of that name.
+    rank = {}
+    sharing = {}
+    for material in materials:
+        if material and material.name:
+            sharing.setdefault(geometry_out.without_blender_number(material.name).lower(), []).append(material)
+    for group in sharing.values():
+        for number, material in enumerate(sorted(group, key=lambda m: m.name)):
+            rank[material] = number
     out = []
     for material in materials:
         name = geometry_out.without_blender_number(material.name) if material and material.name else ""
         block_name = "" if name == "__noname" else name
-        block = by_name.get(block_name) or (blocks[0] if blocks else DEFAULT_BLOCK)
+        named = by_name.get(block_name.lower())
+        block = named[min(rank.get(material, 0), len(named) - 1)] if named else None
         texture = geometry_out.material_texture(material)
         diffuse = geometry_out.dds_name(texture) if texture != "none" else ""
-        block = re.sub(r'(\bname\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + block_name + '"', block, count=1)
-        block = re.sub(r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + diffuse + '"', block, count=1)
+        if block is None:    # no block of that name: the first one, named and textured as the material
+            block = blocks[0] if blocks else DEFAULT_BLOCK
+            block = re.sub(r'(\bname\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + block_name + '"', block, count=1)
+            block = re.sub(r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + diffuse + '"', block, count=1)
+        elif diffuse and not re.search(r'texDiffuse\s*=\s*\{\s*name\s*=\s*"' + re.escape(diffuse) + '"', block, re.I):
+            # the material's picture was changed in Blender: the block follows it
+            block = re.sub(r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + diffuse + '"', block, count=1)
         out.append(block)
     text = "\n\n".join(out) + "\n\n"
     rest = BLOCK_RE.sub("", stored).strip()

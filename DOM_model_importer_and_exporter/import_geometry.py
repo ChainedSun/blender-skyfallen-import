@@ -183,6 +183,32 @@ def parse_vmsp_file(vmsp_path):
     return materials
 
 
+def vmsp_materials_by_name(vmsp_path):
+    """The .vmsp's material blocks by the material's name (lower case, as the .vmsp writes it; the model
+    file writes the same names in capitals): name -> [(block type, {texture kind: file name}), ...], one entry
+    for each block of that name (a model can give two materials one name). A model with
+    many materials (the heroes: 264, each naming its own atlas and gloss map) can only be matched this way:
+    its .bma gives most materials the texture "none", and parse_vmsp_file keeps one block per type."""
+    if not os.path.isfile(vmsp_path):
+        return {}
+    with open(vmsp_path, "r", encoding="cp1251", errors="replace") as f:
+        content = f.read()
+    pattern = r"(fxmaterial_\w+)\s*\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}"
+    result = {}
+    for block_type, block in re.findall(pattern, content, re.DOTALL):
+        found = re.search(r'\bname\s*=\s*"([^"]*)"', block)
+        if not found or not found.group(1):
+            continue
+        textures = {}
+        for key, field in (("diffuse", "texDiffuse"), ("specular", "texSpecular"), ("bump", "texBump"),
+                           ("normal", "texNormal"), ("mixed", "texMixed"), ("envmask", "texEnvmask")):
+            texture = re.search(field + r'\s*=\s*\{\s*name\s*=\s*"([^"]+)"', block)
+            if texture:
+                textures[key] = texture.group(1)
+        result.setdefault(found.group(1).lower(), []).append((block_type, textures))
+    return result
+
+
 def get_texture_name(path, mat_texname):
     # --- TGA TO DDS OVERRIDE ---
     # Forcefully convert legacy TGA requests to modern DDS
@@ -362,7 +388,7 @@ def load_material_from_vmsp(material, vmsp_textures, dirname, material_type=None
         specular_path = os.path.join(dirname, vmsp_textures["specular"])
         try:
             node_specular = nodes.new(type="ShaderNodeTexImage")
-            node_specular.image = bpy.data.images.load(specular_path)
+            node_specular.image = bpy.data.images.load(specular_path, check_existing=True)
             node_specular.image.colorspace_settings.name = "Non-Color"
             node_specular.location = (-300, y_offset)
             # Link to roughness (inverted glossiness)
@@ -462,6 +488,7 @@ def read(file, operation):
 
     print(f"\nLooking for VMSP file: {vmsp_path}")
     vmsp_materials = parse_vmsp_file(vmsp_path)
+    vmsp_by_name = vmsp_materials_by_name(vmsp_path)
     if root is not None and os.path.isfile(vmsp_path):
         with open(vmsp_path, "r", encoding="cp1251", errors="replace") as vmsp_file:
             root[MODEL_VMSP] = vmsp_file.read()
@@ -487,6 +514,7 @@ def read(file, operation):
 
     # Process materials
     materials = []
+    name_count = {}    # how many materials of each name came before: the n-th takes the n-th .vmsp block of that name
     for mat_index, sf_mat in enumerate(sf_geom.materials):
         print(
             f"\n--- Processing material {mat_index}: '{sf_mat.name}' (texture field: '{sf_mat.texture}') ---"
@@ -511,8 +539,17 @@ def read(file, operation):
             vmsp_textures = None
             matched_vmsp = None
 
+            # The block that names this material (what a model of many looks needs), else the texture compare
+            same_name = vmsp_by_name.get(sf_mat.name.lower())
+            named = None
+            if same_name:
+                named = same_name[min(name_count.get(sf_mat.name.lower(), 0), len(same_name) - 1)]
+                name_count[sf_mat.name.lower()] = name_count.get(sf_mat.name.lower(), 0) + 1
+                matched_vmsp, vmsp_textures = named
+                print(f"    \u2713 The .vmsp has a block named '{sf_mat.name.lower()}': {matched_vmsp}")
+
             # Try to find matching VMSP material by comparing texture names
-            for vmsp_name, vmsp_tex_dict in vmsp_materials.items():
+            for vmsp_name, vmsp_tex_dict in ([] if named is not None else vmsp_materials.items()):
                 if "diffuse" in vmsp_tex_dict:
                     vmsp_diffuse_base = (
                         vmsp_tex_dict["diffuse"].lower().replace(".dds", "")
