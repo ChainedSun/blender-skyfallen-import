@@ -1,8 +1,12 @@
-import struct
-import bpy
 import os
+import re
+import struct
+
+import bpy
 import mathutils
 from bpy_extras.io_utils import axis_conversion
+
+from . import import_geometry as geometry_in
 
 
 def write_struct(fmt, file, *values):
@@ -60,25 +64,41 @@ def same_texture(a, b):
     return base(a) == base(b)
 
 
+def material_image(mat):
+    """The image feeding a material's base colour, else its first image, or None."""
+    if mat is None or not mat.use_nodes or not mat.node_tree:
+        return None
+    images = [n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE" and n.image]
+    for node in images:
+        for output in node.outputs:
+            for link in output.links:
+                socket = link.to_socket.name.lower()
+                if "base" in socket or "color" in socket:
+                    return node.image
+    return images[0].image if images else None
+
+
+def material_colour(mat):
+    """The colour (linear) of a material without a picture: its Principled BSDF's base colour, else the
+    viewport colour; light grey without a material."""
+    if mat is None:
+        return (0.6, 0.6, 0.6)
+    if mat.use_nodes and mat.node_tree:
+        for node in mat.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                return tuple(node.inputs["Base Color"].default_value[:3])
+    return tuple(mat.diffuse_color[:3])
+
+
 def material_texture(mat):
-    """The texture name a material exports with: the image feeding its base colour (else its first image),
-    else the name the imported model gave, else "none" (the game's own value for no texture). When the
-    image is the texture the imported model named, the model's own name is kept (zoltar_stay.tga)."""
+    """The texture name a material exports with: its image's (material_image), else the name the imported
+    model gave, else "none" (the game's own value for no texture). When the image is the texture the
+    imported model named, the model's own name is kept (zoltar_stay.tga)."""
     if mat is None:
         return "none"
     kept = mat.get(MATERIAL_TEXTURE)
     kept = kept if isinstance(kept, str) and kept else None
-    image = None
-    if mat.use_nodes and mat.node_tree:
-        images = [n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE" and n.image]
-        for node in images:
-            for output in node.outputs:
-                for link in output.links:
-                    socket = link.to_socket.name.lower()
-                    if image is None and ("base" in socket or "color" in socket):
-                        image = node.image
-        if image is None and images:
-            image = images[0].image
+    image = material_image(mat)
     if image is not None:
         name = dds_name(image_file_name(image))
         return kept if kept and kept.lower() != "none" and same_texture(kept, name) else name
@@ -111,10 +131,84 @@ def pack_vector(vector):
     return packed
 
 
-# ------------------------------------------------- shared by both exporters (this one and export_model)
+# ------------------------------------------------- materials, shared by both exporters
+# The 120 bytes of material settings most of the game's 4.5 models have (zoltar_stay.bma): 3, colours
+# 0.588 and 0.9, 1.0, 128.
+DEFAULT_MATERIAL_BLOCK = bytes.fromhex(
+    "03000000000000000000000000000000" "2b87163f2b87163f2b87163f6666663f" "6666663f6666663f0000000000000000"
+    "000000000000803f80000000").ljust(120, b"\x00")
+
+
+def export_name(material):
+    """The name a material is written with: the model's own, without the .001 Blender adds (several of the
+    game's materials share one, "roof"); the game's models leave an unnamed material empty."""
+    name = without_blender_number(material.name) if material and material.name else ""
+    return "" if name == "__noname" else name
+
+
+def write_material(file, material, name=None, texture=None):
+    """A material in the .bms / .bma: name, texture, and the imported model's four other strings and 120
+    bytes of settings when it had them, else "none" and the settings most of the game's models have."""
+    write_string(export_name(material) if name is None else name, file)
+    write_string(material_texture(material) if texture is None else texture, file)
+    strings = list(material.get(geometry_in.MATERIAL_STRINGS, [])) if material else []
+    for n in range(4):
+        write_string(strings[n] if n < len(strings) else "none", file)
+    block = material.get(geometry_in.MATERIAL_BLOCK) if material else None
+    try:
+        data = bytes.fromhex(block) if isinstance(block, str) else DEFAULT_MATERIAL_BLOCK
+    except ValueError:
+        data = DEFAULT_MATERIAL_BLOCK
+    file.write(data[:120].ljust(120, b"\x00"))
+
+
+# A material made in Blender: its picture, lit by sun and lamps.
+DEFAULT_BLOCK = """fxmaterial_diffuse {
+\tflags = 3
+\talphacut = 128
+\tblend = 0
+\tlayer = 0
+\tname = ""
+\talpha = 255
+\talphagen = { min=0 max=1 noiseamp=0.2 periodmin=1 periodmax=2 }
+\ttexDiffuse = { name="" target=0 }
+\tcLuminosity = { x=0 y=0 z=0 w=1 }
+\tcDiffuse = { x=1 y=1 z=1 w=1 }
+\tfShadowTransp = 0.85
+\ttgDiffuse = { type=0 speedu=0 speedv=0 scaleu=1 scalev=1 }
+}"""
+DIFFUSE_NAME = r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"([^"]*)"'
+
+
+def block_with_name(block, name):
+    """A .vmsp material block under another material name."""
+    return re.sub(r'(\bname\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + name + '"', block, count=1)
+
+
+def block_with_diffuse(block, texture):
+    """A .vmsp material block with another main picture."""
+    return re.sub(DIFFUSE_NAME, lambda m: m.group(1) + '"' + texture + '"', block, count=1)
+
+
+def block_has_diffuse(block, texture):
+    found = re.search(DIFFUSE_NAME, block)
+    return found is not None and found.group(2).lower() == texture.lower()
+
+
+# ------------------------------------------------- space, normals and tangents, shared by both exporters
 def game_from_world():
     """Blender's world space to the game's model space (Y up): the importer's turn, taken off."""
     return axis_conversion(from_forward="Z", from_up="Y").to_4x4().inverted()
+
+
+def game_as_seen():
+    """Blender's world space to the game's, left and right kept as they look (tried in the game with a sign).
+    The game shows its space mirrored against Blender's, so game_from_world, which only turns, swaps them.
+    Mirroring also turns every face's corner order, which is right: in the game's models and collision the
+    corners run the other way round than in Blender (10 of 10 models, every floor of the .cms files).
+    What the importer brings in is swapped and inside out and goes back out the same way, so it stays right with
+    game_from_world; something made in Blender needs this one."""
+    return mathutils.Matrix.Scale(-1, 4, (1, 0, 0)) @ game_from_world()
 
 
 def game_vector(vector):
@@ -198,49 +292,65 @@ def static_short(value, scale):
 MAX_STATIC_VERTICES = 65535      # the indices are 16 bits over all the model's vertices (4.4 has no vertex offset)
 
 
-def collect_static(mesh_objects, material_map):
-    """The selected meshes in the game's space, as fragments (one per material, in material order) and
-    vertices. A vertex is one corner position with one UV and one normal: Blender's corner normals, so
-    sharp edges and flat faces stay sharp. Triangles keep Blender's corner order (as the game's models and
-    the skinned exporter have them)."""
-    to_game = game_from_world()
-    by_material = {}
-    vertices = []
-    keys = {}
+def static_triangles(mesh_objects, as_seen=False):
+    """The meshes' triangles in the game's space: (object, Blender material or None, three corners), a corner
+    being (position, normal, uv, what it belongs to). The normals are Blender's corner normals, so sharp
+    edges and flat faces stay sharp (for as_seen turned, as write_normal_and_tangents wants them). Modifiers are applied. Triangles keep Blender's corner order (as
+    the game's models and the skinned exporter have them), turned round for a mirrored object (a negative
+    scale), whose faces would otherwise be seen from behind. as_seen: for what is made in Blender
+    (game_as_seen), else for what came from the game through the importer."""
+    to_game = game_as_seen() if as_seen else game_from_world()
+    triangles = []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
     for obj in mesh_objects:
-        matrix = to_game @ obj.matrix_world
+        evaluated = obj.evaluated_get(depsgraph)
+        matrix = to_game @ evaluated.matrix_world
         normal_matrix = matrix.to_3x3().inverted().transposed()
-        mesh = obj.data
+        mirrored = evaluated.matrix_world.determinant() < 0
+        mesh = evaluated.to_mesh()
         mesh.calc_loop_triangles()
         corner_normals = mesh.corner_normals
         uv_layer = mesh.uv_layers.active
         for tri in mesh.loop_triangles:
             slot = obj.material_slots[tri.material_index].material if tri.material_index < len(obj.material_slots) else None
-            material = material_map.get(slot, 0)
             corners = []
-            for loop_index, vertex_index in zip(tri.loops, tri.vertices):
+            pairs = list(zip(tri.loops, tri.vertices))
+            for loop_index, vertex_index in (reversed(pairs) if mirrored else pairs):
                 position = matrix @ mesh.vertices[vertex_index].co
                 normal = (normal_matrix @ corner_normals[loop_index].vector).normalized()
                 uv = tuple(uv_layer.data[loop_index].uv) if uv_layer else (0.0, 0.0)
-                corners.append((position, normal, uv, (obj.name, vertex_index)))
-            tangent, bitangent = triangle_tangents(corners[0][0], corners[1][0], corners[2][0],
-                                                   corners[0][2], corners[1][2], corners[2][2])
-            numbers = []
-            for position, normal, uv, source in corners:
-                # One vertex per material too: a fragment's triangles use its own vertices.
-                key = (material, source, round(uv[0], 5), round(uv[1], 5),
-                       round(normal.x, 4), round(normal.y, 4), round(normal.z, 4))
-                number = keys.get(key)
-                if number is None:
-                    number = len(vertices)
-                    keys[key] = number
-                    vertices.append({"pos": position, "normal": normal, "uv": uv,
-                                     "tangent": mathutils.Vector(), "bitangent": mathutils.Vector()})
-                vertices[number]["tangent"] += tangent
-                vertices[number]["bitangent"] += bitangent
-                numbers.append(number)
-            by_material.setdefault(material, []).append(numbers)
+                corners.append((position, -normal if as_seen else normal, uv, (obj.name, vertex_index)))
+            triangles.append((obj, slot, corners))
         print(f"  Object '{obj.name}': {len(mesh.loop_triangles)} triangles")
+        evaluated.to_mesh_clear()
+    return triangles
+
+
+def build_static(triangles):
+    """Triangles as (material number, three corners as static_triangles gives them) to what the file holds:
+    fragments (one per material, in material order), vertices and faces. A vertex is one corner position with
+    one UV and one normal."""
+    by_material = {}
+    vertices = []
+    keys = {}
+    for material, corners in triangles:
+        tangent, bitangent = triangle_tangents(corners[0][0], corners[1][0], corners[2][0],
+                                               corners[0][2], corners[1][2], corners[2][2])
+        numbers = []
+        for position, normal, uv, source in corners:
+            # One vertex per material too: a fragment's triangles use its own vertices.
+            key = (material, source, round(uv[0], 5), round(uv[1], 5),
+                   round(normal.x, 4), round(normal.y, 4), round(normal.z, 4))
+            number = keys.get(key)
+            if number is None:
+                number = len(vertices)
+                keys[key] = number
+                vertices.append({"pos": position, "normal": normal, "uv": uv,
+                                 "tangent": mathutils.Vector(), "bitangent": mathutils.Vector()})
+            vertices[number]["tangent"] += tangent
+            vertices[number]["bitangent"] += bitangent
+            numbers.append(number)
+        by_material.setdefault(material, []).append(numbers)
     fragments = []
     faces = []
     for material in sorted(by_material):
@@ -260,8 +370,8 @@ def export_static(filepath, mesh_objects):
         return write_meshes(file, filepath, mesh_objects)
 
 
-def write_meshes(file, filepath, mesh_objects):
-    """Export these mesh objects as one BMS file, its .vmsp beside it and their textures"""
+def write_meshes(file, filepath, mesh_objects, textures=True):
+    """Export these mesh objects as one BMS file, its .vmsp beside it and (textures) their pictures as PNG"""
     print("\n" + "=" * 70)
     print("SKYFALLEN EXPORT STARTED")
     print("=" * 70)
@@ -287,7 +397,23 @@ def write_meshes(file, filepath, mesh_objects):
         # Add dummy material
         materials.append(None)
 
-    fragments, all_vertices, all_faces = collect_static(mesh_objects, material_map)
+    triangles = [(material_map.get(slot, 0), corners) for _obj, slot, corners in static_triangles(mesh_objects)]
+    if not write_bms(file, triangles, materials, [export_name(m) for m in materials]):
+        return False
+    rest = next((obj[geometry_in.MODEL_VMSP_REST] for obj in mesh_objects if obj.get(geometry_in.MODEL_VMSP_REST)), "")
+    with open(os.path.splitext(filepath)[0] + ".vmsp", "w", encoding="cp1251", errors="replace") as vmsp_file:
+        vmsp_file.write(static_vmsp_text(materials, [export_name(m) for m in materials], rest=rest))
+
+    if textures:
+        export_textures(filepath, materials)
+    return True
+
+
+def write_bms(file, triangles, materials, names, texture_names=None):
+    """Writes a static .bms 4.4 into the open file: triangles as build_static takes them, the materials (None =
+    a nameless one without a picture), each with the name it gets in the file and, where it is not its own, the
+    picture's name. False when the model is too big."""
+    fragments, all_vertices, all_faces = build_static(triangles)
     if len(all_vertices) > MAX_STATIC_VERTICES:
         print(f"ERROR: the model has {len(all_vertices)} vertices; a .bms 4.4 holds {MAX_STATIC_VERTICES}")
         return False
@@ -308,25 +434,11 @@ def write_meshes(file, filepath, mesh_objects):
     # Write materials
     write_header("MeshMaterials", len(materials), file)
 
-    for mat in materials:
-        # The model's own name: several of the game's materials share one ("roof", which the game fades
-        # inside houses), and Blender numbers the repeats.
-        mat_name = without_blender_number(mat.name) if mat and mat.name else "__noname"
-        tex_name = material_texture(mat)
-        if tex_name == "none":
-            print(f"  NOTE: material '{mat_name}' has no texture (no image, and none from an import): written as \"none\"")
-
-        write_string(mat_name, file)
-        write_string(tex_name, file)
-
-        # 4 unknown strings (always "none" in original files)
-        for _ in range(4):
-            write_string("none", file)
-
-        # 120 bytes of material settings (use zeros as default)
-        file.write(b"\x00" * 120)
-
-        print(f"  Material: {mat_name}, texture: {tex_name} (BMS header)")
+    for number, mat in enumerate(materials):
+        texture = texture_names[number] if texture_names else material_texture(mat)
+        if texture == "none":
+            print(f"  NOTE: material '{mat.name if mat else ''}' has no texture (no image, and none from an import): written as \"none\"")
+        write_material(file, mat, names[number], texture)
 
     # Write fragments
     write_header("MeshFragmentsStatic", len(fragments), file)
@@ -385,153 +497,52 @@ def write_meshes(file, filepath, mesh_objects):
     print(f"Exported {len(all_vertices)} vertices, {len(all_faces)} faces")
     print("=" * 70 + "\n")
 
-    # Export VMSP file
-    # Handle filepath without extension correctly
-    if "." in filepath:
-        base_path = filepath.rsplit(".", 1)[0]
-    else:
-        base_path = filepath
-
-    vmsp_path = base_path + ".vmsp"
-    print(f"Target VMSP path: {vmsp_path}")
-    export_vmsp(vmsp_path, materials)
-
-    # Export/copy DDS textures
-    export_textures(filepath, materials)
-
     return True
 
 
-def export_vmsp(vmsp_path, materials):
-    """Export VMSP material file"""
-    print("=" * 70)
-    print(f"EXPORTING VMSP: {vmsp_path}")
-    print("=" * 70)
-
-    try:
-        with open(vmsp_path, "w", encoding="utf-8") as f:
-            for i, mat in enumerate(materials):
-                if not mat:
-                    continue
-
-                # Determine material type based on what textures are present
-                has_specular = False
-                has_normal = False
-                diffuse_tex = material_texture(mat)
-                if diffuse_tex != "none":
-                    diffuse_tex = dds_name(diffuse_tex)
-                specular_tex = "none"
-                bump_tex = "none"
-
-                if mat.use_nodes:
-                    for node in mat.node_tree.nodes:
-                        if node.type == "TEX_IMAGE" and node.image:
-                            img_name = dds_name(image_file_name(node.image))
-
-                            # Try to determine texture type from node connections
-                            for output in node.outputs:
-                                for link in output.links:
-                                    socket_name = link.to_socket.name.lower()
-                                    if "base" in socket_name or "color" in socket_name:
-                                        pass  # the diffuse: material_texture above
-                                    elif (
-                                        "rough" in socket_name
-                                        or "specular" in socket_name
-                                    ):
-                                        specular_tex = img_name
-                                        has_specular = True
-                                    elif "normal" in socket_name:
-                                        bump_tex = img_name
-                                        has_normal = True
+# Attach points 0 to 8 at the model's origin: every static model of the game has these lines.
+DEFAULT_STATIC_REST = "".join(
+    f'patch_attach {n} "scene root"   0.000000 0.000000 0.000000   0.000000 0.000000 0.000000   1.000000\n'
+    for n in range(9)) + "\npatch_instanced 0"
 
 
-                # Determine auxiliary textures
-                # Search for _glossness and _ebm variants if not found in nodes
-                env_tex = "perlin_cube01.dds"  # Hardcoded default from reference
+def emission(material):
+    """A material's glow as three numbers 0 to 1 (Principled BSDF: Emission colour times strength)."""
+    if material and material.use_nodes and material.node_tree:
+        for node in material.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                colour, strength = node.inputs.get("Emission Color"), node.inputs.get("Emission Strength")
+                if colour is not None and strength is not None:
+                    return [max(0.0, min(1.0, c * strength.default_value)) for c in colour.default_value[:3]]
+    return [0.0, 0.0, 0.0]
 
-                # Derive base texture name from diffuse, fallback to material name
-                base_tex_name = diffuse_tex if diffuse_tex != "none" else mat.name
-                if base_tex_name.lower().endswith(".dds"):
-                    base_tex_name = base_tex_name[:-4]
 
-                specular_tex = f"{base_tex_name}_glossness.dds"
-                envmask_tex = (
-                    f"{base_tex_name}_ebm.dds"  # Guessing standard naming convention
-                )
+def static_block(material, name, texture=None):
+    """A static material's block of the .vmsp: the one it was imported with, word for word (its picture
+    changed when the material's was), else the default: the picture, lit, glowing as the material's
+    Emission says."""
+    texture = texture or material_texture(material)
+    diffuse = dds_name(texture) if texture != "none" else ""
+    stored = material.get(geometry_in.MATERIAL_VMSP) if material else None
+    if isinstance(stored, str) and geometry_in.VMSP_BLOCK.search(stored):
+        block = stored
+        if name.lower() != material.get(geometry_in.MATERIAL_NAME, "").lower().replace("__noname", ""):
+            block = block_with_name(block, name)
+        if diffuse and not block_has_diffuse(block, diffuse) and not same_texture(diffuse, dds_name(material.get(MATERIAL_TEXTURE) or "none")):
+            block = block_with_diffuse(block, diffuse)
+        return block
+    block = block_with_diffuse(block_with_name(DEFAULT_BLOCK, name), diffuse)
+    glow = emission(material)
+    if any(glow):
+        block = re.sub(r"cLuminosity = \{[^}]*\}", "cLuminosity = {{ x={:.3f} y={:.3f} z={:.3f} w=1 }}".format(*glow), block)
+    return block
 
-                # Choose material type based on explicit node connections only
-                if has_specular or has_normal:
-                    mat_type = "fxmaterial_specularenvmask"
-                else:
-                    mat_type = "fxmaterial_diffuse"
 
-                # Write material block
-                f.write(f"{mat_type} {{\n")
-                f.write(f"\tflags = 18\n")  # 18 = 0x12
-                f.write(f"\talphacut = 128\n")
-                f.write(f"\tblend = 0\n")
-                f.write(f"\tlayer = 0\n")
-                f.write(f'\tname = ""\n')
-                f.write(f"\talpha = 255\n")
-                f.write(
-                    f"\talphagen = {{ min=0 max=1 noiseamp=0.2 periodmin=1 periodmax=2 }}\n"
-                )
-
-                # Write textures
-                f.write(f'\ttexDiffuse = {{ name="{diffuse_tex}" target=0 }}\n')
-                if mat_type == "fxmaterial_specularenvmask":
-                    f.write(f'\ttexSpecular = {{ name="{specular_tex}" target=0 }}\n')
-                    f.write(f'\ttexEnv = {{ name="{env_tex}" target=0 }}\n')
-                    f.write(f'\ttexEnvmask = {{ name="{envmask_tex}" target=0 }}\n')
-
-                # Write color parameters
-                if mat_type == "fxmaterial_specularenvmask":
-                    f.write(f"\tcLuminosity = {{ x=0.051 y=0.075 z=0.051 w=1 }}\n")
-                    f.write(f"\tcDiffuse = {{ x=0.851 y=0.890 z=1 w=1 }}\n")
-                    f.write(f"\tcSpecular = {{ x=0.416 y=0.459 z=0.561 w=1 }}\n")
-                    f.write(f"\tcEnv = {{ x=1 y=1 z=1 w=1 }}\n")
-
-                    f.write(f"\tfShadowTransp = 0.86\n")
-
-                    f.write(
-                        f"\ttgDiffuse = {{ type=0 speedu=0 speedv=0 scaleu=1 scalev=1 }}\n"
-                    )
-                    f.write(
-                        f"\ttgSpecular = {{ type=0 speedu=0 speedv=0 scaleu=1 scalev=1 }}\n"
-                    )
-                else:
-                    f.write(f"\tcLuminosity = {{ x=1 y=1 z=1 w=1 }}\n")
-                    f.write(f"\tcDiffuse = {{ x=1 y=1 z=1 w=1 }}\n")
-                    f.write(f"\tfShadowTransp = 1\n")
-
-                    f.write(
-                        f"\ttgDiffuse = {{ type=0 speedu=0 speedv=0 scaleu=1 scalev=1 }}\n"
-                    )
-
-                f.write(f"}}\n\n")
-
-                print(
-                    f"  Material '{mat.name}': type={mat_type}, diffuse={diffuse_tex}"
-                )
-
-            print("✓ VMSP export complete (materials)\n")
-
-            # Add patch/instance commands
-            # These are required for the game to place the object in the scene
-            print("  Writing scene attachment commands...")
-            f.write("# Attaching to scene root\n")
-            f.write(
-                'patch_attach 0 "scene root" 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000 1.000000\n'
-            )
-            f.write("\n")
-            f.write("patch_instanced 0\n")
-            f.write("\n")
-
-        return True
-
-    except Exception as e:
-        print(f"✗ VMSP export failed: {e}\n")
-        return False
+def static_vmsp_text(materials, names, texture_names=None, rest=""):
+    """A static model's .vmsp: a block per material, then the imported model's other lines (attach points,
+    boxes, instancing) or the game's usual ones."""
+    blocks = [static_block(m, names[n], texture_names[n] if texture_names else None) for n, m in enumerate(materials)]
+    return "\n\n".join(blocks) + "\n\n" + (rest or DEFAULT_STATIC_REST) + "\n"
 
 
 def export_textures(bms_path, materials):

@@ -6,13 +6,15 @@ from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from bpy.types import Operator
 
+from . import building_panel
+
 bl_info = {
     "name": "Skyfallen TheEngine 3D Data Importer/Exporter",
     "author": "Danil Gulin",
-    "version": (2, 1, 0),
+    "version": (2, 2, 0),
     "blender": (2, 80, 0),
     "location": "File > Import/Export > Skyfallen Geometry",
-    "description": "Imports and exports BMS and BMA files",
+    "description": "Imports and exports BMS and BMA files, and writes buildings (BLD) from a collection",
     "warning": "",
     "category": "Import-Export",
 }
@@ -41,6 +43,12 @@ class ImportGeometry(Operator, ImportHelper):
         description="Also import the model's animations: every .bsa beside it named after it (zoltar_stay.bma: "
                     "zoltar_*.bsa) with as many bones as its skeleton, each as its own action (needs the DoM .bsa importer)",
         default=True,
+    )
+    as_shown: BoolProperty(
+        name="For a building",
+        description="Show a static model as the game does: without this its left and right are swapped (letters read "
+                    "backwards), which \"DoM Model\" swaps back when it exports. \"DoM Building\" needs it on",
+        default=False,
     )
 
     def execute(self, context):
@@ -197,9 +205,11 @@ def register():
     bpy.utils.register_class(ExportDomModel)
     bpy.types.TOPBAR_MT_file_import.append(menu_import_geometry)
     bpy.types.TOPBAR_MT_file_export.append(menu_export_geometry)
+    building_panel.register()
 
 
 def unregister():
+    building_panel.unregister()
     bpy.utils.unregister_class(ImportGeometry)
     bpy.utils.unregister_class(ExportGeometry)
     bpy.utils.unregister_class(ExportModel)
