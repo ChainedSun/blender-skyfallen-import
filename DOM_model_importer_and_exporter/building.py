@@ -24,6 +24,10 @@ Storeys
     house_<n>.bld  nothing; as its "roof": the real roof.    Inside = storeys 1 to n.
   On storey 1 all of them fade, on storey 2 all but the first, and so on. All floors to stand on and the walk
   points are in the first. With one storey, or with the option off, it is the one file.
+  A level names house.bld alone: our DLL (DOM-SecondDawn, building-storeys.cpp) reads the line "#dom_building storeys
+  <n>" in it and puts the others at the same spot. Every file but the last also has boxes named ZONE_ABOVE over the
+  storey it hides: the DLL hides the creatures and things in them together with it (the game would leave them
+  standing in the air).
 """
 import os
 import re
@@ -45,6 +49,9 @@ STOREY_AREA = 6.0             # a floor of less covered area is no storey of its
 SLAB = 0.8                    # how far below a floor its underside is looked for
 CELL = 0.5                    # grid of the inside boxes
 FAR_FROM_ORIGIN = 60.0
+MARK = "#dom_building"        # begins the line by which the DLL knows our files (a comment to the game)
+ZONE_ABOVE = "dom_storey_above"
+MOST_STOREYS = 20
 
 
 class BuildingError(Exception):
@@ -523,16 +530,27 @@ class Pictures:
 
 
 # ------------------------------------------------------------------------------------------------------- files
-def zone_lines(number, low, high, inside):
-    """One zone of the .bld: an inside box (the 4th flag: standing in it is being inside; 64 as the academy's
-    rooms have) or a box of the ground the house stands on ("size box")."""
+def above_boxes(building, storey):
+    """The boxes over the floors of a storey, from its underside to the next one's: who is in them is on it."""
+    bottom = building.cuts[storey - 2]
+    top = building.cuts[storey - 1] if storey <= len(building.cuts) else building.high().y + 1
+    cells = cells_of([f for f in building.drawn + building.solid if f.storey == storey and f.part != "roof" and
+                      abs(f.normal.y) > 0.5], 1.0)
+    return [(Vector((x0 - 0.5, bottom, z0 - 0.5)), Vector((x1 + 0.5, top, z1 + 0.5))) for x0, z0, x1, z1 in rectangles(cells)]
+
+
+def zone_lines(number, low, high, kind):
+    """One zone of the .bld. "inside": standing in it is being inside (the 4th flag; 64 as the academy's rooms have).
+    "ground": the house stands on it ("size box"). "above": nothing to the game, only a place with a name."""
+    inside, size_box = kind == "inside", int(kind == "ground")
+    zone_name = ZONE_ABOVE if kind == "above" else ""
     w, h, d = high - low
     corners = [(0, 0, 0), (0, h, 0), (w, h, 0), (w, 0, 0), (0, 0, d), (0, h, d), (w, h, d), (w, 0, d)]
-    return ['build_start_zone ""',
+    return [f'build_start_zone "{zone_name}"',
             "build_zone_box " + " ".join(f"{c:.6f}" for corner in corners for c in corner),
             f"build_zone_flags 0 0 0 {1 if inside else 0}",
             f"build_zone_flags_mask {64 if inside else 0}",
-            f"build_zone_is_size_box {0 if inside else 1}",
+            f"build_zone_is_size_box {size_box}",
             "build_zone_prefered_distance 0.000000",
             "build_zone_angle -45.000000",
             f"build_properties {low.x:.6f} {low.y:.6f} {low.z:.6f} 1.000000 0.000000 0.000000 0.000000",
@@ -545,12 +563,14 @@ def collision_name(stem):
     return f"collision_{stem}.cms"
 
 
-def bld_text(building, stem, inside, ground, ways, with_collision):
+def bld_text(building, stem, mark, zones, ways, with_collision):
+    """mark: what the DLL is told about the file; zones: (low corner, high corner, kind)."""
     low, high = building.low(), building.high()
     lines = [f"build_global_boundingbox {low.x:.6f} {low.y:.6f} {low.z:.6f} {high.x:.6f} {high.y:.6f} {high.z:.6f} ",
+             f"{MARK} {mark}",
              f"build_building_properties {high.y:.6f}"]
-    for number, (a, b, is_inside) in enumerate([(a, b, True) for a, b in inside] + [(a, b, False) for a, b in ground]):
-        lines += zone_lines(number, a, b, is_inside)
+    for number, (a, b, kind) in enumerate(zones):
+        lines += zone_lines(number, a, b, kind)
     lines += [f'build_ctg "{stem}.bms"', "build_find_position", ""]
     lines += ways
     lines.append(f'build_start_mesh "{stem}.bms"')
@@ -612,10 +632,9 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
 
     os.makedirs(folder, exist_ok=True)
     pictures = Pictures(building, folder)
-    report, stems = [], []
+    report = []
     for number in range(1, files + 1):
         stem = name if number == 1 else f"{name}_{number}"
-        stems.append(stem)
         last = number == files
 
         def part_here(face):
@@ -654,7 +673,12 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
                 file.write(cms.write(cms.build(kinds)))
         boxes = [box for storey in (inside if last else inside[:number]) for box in storey]
         with open(path + ".bld", "w", encoding="cp1251", newline="") as file:
-            file.write(bld_text(building, stem, boxes, footprint(building) if number == 1 else [],
+            zones = [(a, b, "inside") for a, b in boxes]
+            if number == 1:
+                zones += [(a, b, "ground") for a, b in footprint(building)]
+            if not last:
+                zones += [(a, b, "above") for a, b in above_boxes(building, number + 1)]
+            file.write(bld_text(building, stem, f"storeys {files}" if number == 1 else f"storey {number} of {name}", zones,
                                 ways if number == 1 else [], bool(kinds)))
         report.append(f"{stem}.bld ({len(triangles)} faces, {len(boxes)} inside boxes)")
     report.append(f"{count} storey{'s' if count > 1 else ''}, floors at " + ", ".join(f"{y:.2f}" for y in building.floors))
@@ -663,6 +687,22 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
         report.append(f"{len(pictures.written)} pictures written")
     if pictures.named:
         report.append("pictures used by name, as the game's own: " + ", ".join(sorted(pictures.named)))
+    for number in range(files + 1, MOST_STOREYS + 1):
+        remove_old(folder, name, number)
     if files > 1:
-        report.append("place all of them at the same spot: " + ", ".join(f"{stem}.bld" for stem in stems))
+        report.append(f"place {name}.bld alone: the other storeys come with it")
     return report, warnings
+
+
+def remove_old(folder, name, number):
+    """Takes away a further storey's files that an earlier export of a higher house wrote (only files with our line)."""
+    stem = f"{name}_{number}"
+    path = os.path.join(folder, stem + ".bld")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="cp1251", errors="replace") as file:
+        if f"{MARK} storey {number} of {name}\n" not in file.read():
+            return
+    for old in (stem + ".bld", stem + ".bms", stem + ".vmsp", collision_name(stem)):
+        if os.path.isfile(os.path.join(folder, old)):
+            os.remove(os.path.join(folder, old))
