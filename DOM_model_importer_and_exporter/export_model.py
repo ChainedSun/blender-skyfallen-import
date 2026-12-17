@@ -45,11 +45,6 @@ MAX_VERTICES = 65535
 BONE_NAME_LIMIT = 31
 BONE_FLAGS = 1
 SCENE_ROOT = "scene root"
-# The 120 bytes of material settings most of the game's 4.5 models have (zoltar_stay.bma): 3, colours
-# 0.588 and 0.9, 1.0, 128.
-DEFAULT_MATERIAL_BLOCK = bytes.fromhex(
-    "03000000000000000000000000000000" "2b87163f2b87163f2b87163f6666663f" "6666663f6666663f0000000000000000"
-    "000000000000803f80000000").ljust(120, b"\x00")
 # Attach points a Biped character gets when its model was made in Blender (as zoltar_stay.vmsp lists
 # them: the game finds weapons' and effects' places by these numbers).
 DEFAULT_ATTACH = ("bip01 l hand", "bip01 r hand", "bip01 head", "bip01 l forearm", "bip01 r forearm",
@@ -336,22 +331,6 @@ def build_fragments(triangles, warnings):
 
 
 # ---------------------------------------------------------------------------------------------- writing
-def write_material(file, material):
-    write = geometry_out.write_string
-    name = geometry_out.without_blender_number(material.name) if material and material.name else ""
-    write("" if name == "__noname" else name, file)   # the game's models leave an unnamed material empty
-    write(geometry_out.material_texture(material), file)
-    strings = list(material.get(geometry_in.MATERIAL_STRINGS, [])) if material else []
-    for n in range(4):
-        write(strings[n] if n < len(strings) else "none", file)
-    block = material.get(geometry_in.MATERIAL_BLOCK) if material else None
-    try:
-        data = bytes.fromhex(block) if isinstance(block, str) else DEFAULT_MATERIAL_BLOCK
-    except ValueError:
-        data = DEFAULT_MATERIAL_BLOCK
-    file.write(data[:120].ljust(120, b"\x00"))
-
-
 def write_bma(path, bones, materials, fragments, vertices):
     w = geometry_out.write_struct
     with open(path, "wb") as file:
@@ -375,7 +354,7 @@ def write_bma(path, bones, materials, fragments, vertices):
 
         geometry_out.write_header("MeshMaterials", len(materials), file)
         for material in materials:
-            write_material(file, material)
+            geometry_out.write_material(file, material)
 
         geometry_out.write_header("MeshFragmentsSkinned", len(fragments), file)
         offset = 0
@@ -414,29 +393,12 @@ def write_bma(path, bones, materials, fragments, vertices):
 
 
 # ---------------------------------------------------------------------------------------------- .vmsp
-BLOCK_RE = re.compile(r"(fxmaterial_\w+)\s*\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
-DEFAULT_BLOCK = """fxmaterial_diffuse {
-\tflags = 3
-\talphacut = 128
-\tblend = 0
-\tlayer = 0
-\tname = ""
-\talpha = 255
-\talphagen = { min=0 max=1 noiseamp=0.2 periodmin=1 periodmax=2 }
-\ttexDiffuse = { name="" target=0 }
-\tcLuminosity = { x=0 y=0 z=0 w=1 }
-\tcDiffuse = { x=1 y=1 z=1 w=1 }
-\tfShadowTransp = 0.85
-\ttgDiffuse = { type=0 speedu=0 speedv=0 scaleu=1 scalev=1 }
-}"""
-
-
 def vmsp_text(armature, materials, bones, triangles):
     """The .vmsp: one material block per material (the imported model's own block of that name, else its
     first, else a plain diffuse one; name and diffuse texture set to the material's), then the imported
     model's other lines (attach points, collision spheres) or defaults."""
     stored = armature.get(geometry_in.MODEL_VMSP) or ""
-    blocks = [m.group(0) for m in BLOCK_RE.finditer(stored)]
+    blocks = [m.group(0) for m in geometry_in.VMSP_BLOCK.finditer(stored)]
     by_name = {}
     for block in blocks:
         found = re.search(r'name\s*=\s*"([^"]*)"', block)
@@ -460,15 +422,14 @@ def vmsp_text(armature, materials, bones, triangles):
         texture = geometry_out.material_texture(material)
         diffuse = geometry_out.dds_name(texture) if texture != "none" else ""
         if block is None:    # no block of that name: the first one, named and textured as the material
-            block = blocks[0] if blocks else DEFAULT_BLOCK
-            block = re.sub(r'(\bname\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + block_name + '"', block, count=1)
-            block = re.sub(r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + diffuse + '"', block, count=1)
-        elif diffuse and not re.search(r'texDiffuse\s*=\s*\{\s*name\s*=\s*"' + re.escape(diffuse) + '"', block, re.I):
+            block = blocks[0] if blocks else geometry_out.DEFAULT_BLOCK
+            block = geometry_out.block_with_diffuse(geometry_out.block_with_name(block, block_name), diffuse)
+        elif diffuse and not geometry_out.block_has_diffuse(block, diffuse):
             # the material's picture was changed in Blender: the block follows it
-            block = re.sub(r'(texDiffuse\s*=\s*\{\s*name\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + diffuse + '"', block, count=1)
+            block = geometry_out.block_with_diffuse(block, diffuse)
         out.append(block)
     text = "\n\n".join(out) + "\n\n"
-    rest = BLOCK_RE.sub("", stored).strip()
+    rest = geometry_in.VMSP_BLOCK.sub("", stored).strip()
     if rest:
         text += rest + "\n"
     else:

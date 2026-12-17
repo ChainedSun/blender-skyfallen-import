@@ -22,6 +22,13 @@ MATERIAL_STRINGS = "dom_strings"
 MATERIAL_BLOCK = "dom_block"
 BONE_END = "dom_end"
 MODEL_VMSP = "dom_vmsp"
+# A material's own block of the .vmsp, word for word (type, all textures, colours, flags), so that a static
+# model goes back out with the materials it came with; and, on a static model's object, the .vmsp's other
+# lines (attach points, boxes, instancing), which belong to no material.
+MATERIAL_VMSP = "dom_vmsp_block"
+MATERIAL_NAME = "dom_name"          # the name the model gave the material (its block may have another, or none)
+MODEL_VMSP_REST = "dom_vmsp_rest"
+VMSP_BLOCK = re.compile(r"fxmaterial_\w+\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}")
 BONE_REST = "dom_rest"
 
 
@@ -206,6 +213,44 @@ def vmsp_materials_by_name(vmsp_path):
             if texture:
                 textures[key] = texture.group(1)
         result.setdefault(found.group(1).lower(), []).append((block_type, textures))
+    return result
+
+
+def read_vmsp(vmsp_path):
+    """The .vmsp's text, or "" when there is none."""
+    if not os.path.isfile(vmsp_path):
+        return ""
+    with open(vmsp_path, "r", encoding="cp1251", errors="replace") as f:
+        return f.read()
+
+
+def vmsp_block_name(block):
+    found = re.search(r'\bname\s*=\s*"([^"]*)"', block)
+    return found.group(1).lower() if found else ""
+
+
+def vmsp_blocks_for(names, text):
+    """For each material name of the model (in the file's order) its block of the .vmsp, word for word, or
+    None. The n-th material takes the n-th block when that block has its name (the game writes both in one
+    order), else the next unused block of its name; a name no block has, in a model with as many blocks as
+    materials (the academy's doors: "indoor" and ""), takes the block of its number."""
+    blocks = VMSP_BLOCK.findall(text)
+    by_name = {}
+    for block in blocks:
+        by_name.setdefault(vmsp_block_name(block), []).append(block)
+    rank, result = {}, []
+    for index, name in enumerate(names):
+        name = "" if name == "__noname" else name.lower()
+        number = rank.get(name, 0)
+        rank[name] = number + 1
+        if index < len(blocks) and vmsp_block_name(blocks[index]) == name:
+            result.append(blocks[index])
+        else:
+            same = by_name.get(name)
+            if same:
+                result.append(same[min(number, len(same) - 1)])
+            else:
+                result.append(blocks[index] if len(blocks) == len(names) else None)
     return result
 
 
@@ -489,9 +534,10 @@ def read(file, operation):
     print(f"\nLooking for VMSP file: {vmsp_path}")
     vmsp_materials = parse_vmsp_file(vmsp_path)
     vmsp_by_name = vmsp_materials_by_name(vmsp_path)
-    if root is not None and os.path.isfile(vmsp_path):
-        with open(vmsp_path, "r", encoding="cp1251", errors="replace") as vmsp_file:
-            root[MODEL_VMSP] = vmsp_file.read()
+    vmsp_whole = read_vmsp(vmsp_path)
+    vmsp_blocks = vmsp_blocks_for([sf_mat.name for sf_mat in sf_geom.materials], vmsp_whole)
+    if root is not None and vmsp_whole:
+        root[MODEL_VMSP] = vmsp_whole
 
     if vmsp_materials:
         print(f"✓ Found VMSP file with {len(vmsp_materials)} material definitions")
@@ -524,6 +570,9 @@ def read(file, operation):
         if sf_mat.block is not None:
             material[MATERIAL_STRINGS] = list(sf_mat.strings)
             material[MATERIAL_BLOCK] = sf_mat.block.hex()
+        if vmsp_blocks[mat_index]:
+            material[MATERIAL_VMSP] = vmsp_blocks[mat_index]
+            material[MATERIAL_NAME] = sf_mat.name
 
         # Try to use VMSP data first
         material_loaded = False
@@ -728,6 +777,9 @@ def read(file, operation):
         modifier.use_bone_envelopes = False
     else:
         obj.matrix_world = to_blender
+        rest = VMSP_BLOCK.sub("", vmsp_whole).strip()
+        if rest:
+            obj[MODEL_VMSP_REST] = rest
 
     print("\n" + "=" * 70)
     print("IMPORT COMPLETE")
