@@ -6,13 +6,15 @@ from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from bpy.types import Operator
 
+from . import building_panel
+
 bl_info = {
     "name": "Skyfallen TheEngine 3D Data Importer/Exporter",
     "author": "Danil Gulin",
-    "version": (2, 1, 0),
+    "version": (2, 2, 0),
     "blender": (2, 80, 0),
     "location": "File > Import/Export > Skyfallen Geometry",
-    "description": "Imports and exports BMS and BMA files",
+    "description": "Imports and exports BMS and BMA files, and writes buildings (BLD) from a collection",
     "warning": "",
     "category": "Import-Export",
 }
@@ -197,9 +199,11 @@ def register():
     bpy.utils.register_class(ExportDomModel)
     bpy.types.TOPBAR_MT_file_import.append(menu_import_geometry)
     bpy.types.TOPBAR_MT_file_export.append(menu_export_geometry)
+    building_panel.register()
 
 
 def unregister():
+    building_panel.unregister()
     bpy.utils.unregister_class(ImportGeometry)
     bpy.utils.unregister_class(ExportGeometry)
     bpy.utils.unregister_class(ExportModel)
