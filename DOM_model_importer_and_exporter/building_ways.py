@@ -8,16 +8,20 @@ build_waylink (from, to), build_end_ways.
 
 Here: a fine net (half a unit) over every floor and ramp where somebody can stand, linked where somebody can walk.
 Every second point of it is the net that is written; where that falls apart (a narrow door, a stair between two
-of its rows), the shortest way through the fine net joins it again. An entrance (the Empty on the ground before
+of its rows), the shortest way through the fine net joins it again. A point nearer to a wall, a rail or the edge of
+a floor beside a stair than the game lets a character come is pushed away from it, or left out. An entrance (the Empty on the ground before
 the door) becomes a point itself, joined to the nearest points it has a free way to.
 """
 import heapq
+from math import cos, pi, sin
 
 from mathutils import Vector
 
 FINE = 0.5               # the fine net; the written one is twice as wide, as the game's
 ABOVE = 0.2              # a point's height over the floor
-RADIUS = 0.35            # room a creature needs around it
+RADIUS = 0.65            # room around a character: the game stops it 0.6 from a wall
+LOW_RADIUS = 0.35        # the same for low things; less, because the next steps of a stair are in reach there
+AROUND = [Vector((cos(i * pi / 6), 0, sin(i * pi / 6))) for i in range(12)]
 HEADROOM = 1.6
 CLIMB = 1.0              # rise over run a link may have
 GROUPS = 16
@@ -49,14 +53,41 @@ class Net:
                 result.append(place.y)
             y = place.y - 0.01
 
-    def room(self, point):
-        """Whether somebody can stand at a point: nothing in the way at the knees, the chest or over the head."""
-        if self.tree.ray_cast(point, UP, HEADROOM)[0] is not None:
-            return False
-        for height in (0.5, 1.0, 1.4):
-            if self.tree.find_nearest(point + UP * (height - ABOVE + 0.05), RADIUS)[0] is not None:
-                return False
-        return True
+    def too_near(self, point):
+        """How far and where to a point has to be pushed to get away from what is around it; None: far enough."""
+        worst, push = 0.01, None
+        for height in (0.75, 1.1, 1.5):
+            start = point + UP * (height - ABOVE)
+            for way in AROUND:
+                place, _normal, _index, distance = self.tree.ray_cast(start, way, RADIUS)
+                if place is not None and RADIUS - distance > worst:
+                    worst, push = RADIUS - distance, way * (distance - RADIUS)
+        return push
+
+    def standing(self, point):
+        """The place next to a point of the fine net where somebody can stand (the point itself where there is room,
+        else pushed away from the walls, at most half way to the next point), or None."""
+        place = point.copy()
+        for _try in range(4):
+            push = self.too_near(place)
+            if push is None:
+                break
+            place += push
+        else:
+            if self.too_near(place) is not None:
+                return None
+        if place != point:
+            if max(abs(place.x - point.x), abs(place.z - point.z)) > FINE / 2 + 0.01:
+                return None
+            ground, _normal, index, _distance = self.tree.ray_cast(place + UP * 0.4, -UP, 1.2)
+            if ground is None or not self.floor[index]:
+                return None
+            place.y = ground.y + ABOVE
+        if self.tree.ray_cast(place, UP, HEADROOM)[0] is not None:
+            return None
+        if self.tree.find_nearest(place + UP * (0.55 - ABOVE), LOW_RADIUS)[0] is not None:
+            return None
+        return place
 
     def free(self, a, b):
         """Whether somebody can walk from a to b: no wall between (looked for at the knees and the chest, and on
@@ -79,8 +110,8 @@ class Net:
             for k in range(int(self.low.z // FINE), int(self.high.z // FINE) + 2):
                 x, z = i * FINE + 0.01, k * FINE + 0.01     # a little off, so as not to look along the walls' faces
                 for y in self.surfaces(x, z):
-                    point = Vector((x, y + ABOVE, z))
-                    if self.room(point):
+                    point = self.standing(Vector((x, y + ABOVE, z)))
+                    if point is not None:
                         self.columns.setdefault((i, k), []).append(len(self.points))
                         self.points.append(point)
         self.links = [{} for _ in self.points]
@@ -206,7 +237,7 @@ def lines(building):
             here = [n for n in lost if abs(net.points[n].y - ABOVE - height) < 0.5]
             if len(here) >= 8 and not any(abs(net.points[n].y - ABOVE - height) < 0.5 for n in chosen):
                 building.warnings.append(f"creatures cannot reach the floor at {height:.2f} from any entrance (no stairs they can walk, or "
-                                         "a way narrower than 0.7)")
+                                         "a way narrower than 1.4)")
     chosen = {n: others for n, others in chosen.items() if others}
     if not chosen:
         building.warnings.append("no walk points: there is no floor wide enough for a creature to stand on")

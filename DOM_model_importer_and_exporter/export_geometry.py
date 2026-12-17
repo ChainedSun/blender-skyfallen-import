@@ -201,6 +201,16 @@ def game_from_world():
     return axis_conversion(from_forward="Z", from_up="Y").to_4x4().inverted()
 
 
+def game_as_seen():
+    """Blender's world space to the game's, left and right kept as they look (tried in the game with a sign).
+    The game shows its space mirrored against Blender's, so game_from_world, which only turns, swaps them.
+    Mirroring also turns every face's corner order, which is right: in the game's models and collision the
+    corners run the other way round than in Blender (10 of 10 models, every floor of the .cms files).
+    What the importer brings in is swapped and inside out and goes back out the same way, so it stays right with
+    game_from_world; something made in Blender needs this one."""
+    return mathutils.Matrix.Scale(-1, 4, (1, 0, 0)) @ game_from_world()
+
+
 def game_vector(vector):
     """A unit vector packed as the game's models store their normals and tangents: x, y, z as bytes and
     255 in the top byte (every vertex of the game's models; the importer reads that byte as "turned")."""
@@ -282,20 +292,21 @@ def static_short(value, scale):
 MAX_STATIC_VERTICES = 65535      # the indices are 16 bits over all the model's vertices (4.4 has no vertex offset)
 
 
-def static_triangles(mesh_objects):
+def static_triangles(mesh_objects, as_seen=False):
     """The meshes' triangles in the game's space: (object, Blender material or None, three corners), a corner
     being (position, normal, uv, what it belongs to). The normals are Blender's corner normals, so sharp
-    edges and flat faces stay sharp. Modifiers are applied. Triangles keep Blender's corner order (as
+    edges and flat faces stay sharp (for as_seen turned, as write_normal_and_tangents wants them). Modifiers are applied. Triangles keep Blender's corner order (as
     the game's models and the skinned exporter have them), turned round for a mirrored object (a negative
-    scale), whose faces would otherwise be seen from behind."""
-    to_game = game_from_world()
+    scale), whose faces would otherwise be seen from behind. as_seen: for what is made in Blender
+    (game_as_seen), else for what came from the game through the importer."""
+    to_game = game_as_seen() if as_seen else game_from_world()
     triangles = []
     depsgraph = bpy.context.evaluated_depsgraph_get()
     for obj in mesh_objects:
         evaluated = obj.evaluated_get(depsgraph)
         matrix = to_game @ evaluated.matrix_world
         normal_matrix = matrix.to_3x3().inverted().transposed()
-        mirrored = matrix.determinant() < 0
+        mirrored = evaluated.matrix_world.determinant() < 0
         mesh = evaluated.to_mesh()
         mesh.calc_loop_triangles()
         corner_normals = mesh.corner_normals
@@ -308,7 +319,7 @@ def static_triangles(mesh_objects):
                 position = matrix @ mesh.vertices[vertex_index].co
                 normal = (normal_matrix @ corner_normals[loop_index].vector).normalized()
                 uv = tuple(uv_layer.data[loop_index].uv) if uv_layer else (0.0, 0.0)
-                corners.append((position, normal, uv, (obj.name, vertex_index)))
+                corners.append((position, -normal if as_seen else normal, uv, (obj.name, vertex_index)))
             triangles.append((obj, slot, corners))
         print(f"  Object '{obj.name}': {len(mesh.loop_triangles)} triangles")
         evaluated.to_mesh_clear()

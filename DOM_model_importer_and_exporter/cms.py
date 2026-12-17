@@ -23,6 +23,8 @@ THE FILE (read in the game's code, ColMesh_Load 0x006E32B0, and checked on all i
            game does not read them: the planes say the same)
       24 f that box's six planes, normals outwards (the game skips a node when all is outside of one)
     vertices: 3 floats
+  The corners run the other way round than in Blender: (b - a) x (c - a) points INTO the wall or floor
+  (building.py keeps Blender's order, because its turn into the game's axes mirrors).
   u8 "has extras" (+ 8 bytes a triangle: its three neighbours' numbers, u16, 0xffff none, and u16 flags;
      nothing in the game's collision code was found reading them, and 888 files have none: left out here)
   4 f, 4 f the largest and the smallest corner of the box around all (4th number 1)

@@ -36,6 +36,7 @@ from . import building_ways
 from . import cms
 from . import dds
 from . import export_geometry as geometry_out
+from . import import_geometry as geometry_in
 
 FLOOR_SLOPE = 0.64            # a face whose normal points up at least this much (about 50 degrees) is a floor
 NAME_LIMIT = 40               # letters of a building's name (the game's file names end at 63, ours add to it)
@@ -51,13 +52,14 @@ class BuildingError(Exception):
 
 
 class Face:
-    """A triangle of the building in the game's space (x, y up, z)."""
+    """A triangle of the building in the game's space (x, y up, z). Its corners run as the game's do: seen from
+    the front the other way round than Blender's, so the normal is turned."""
     __slots__ = ("obj", "material", "corners", "normal", "part", "floor", "storey", "covered")
 
     def __init__(self, obj, material, corners):
         self.obj, self.material, self.corners = obj, material, corners
         a, b, c = (corner[0] for corner in corners)
-        normal = (b - a).cross(c - a)
+        normal = (c - a).cross(b - a)
         self.normal = normal.normalized() if normal.length > 1e-9 else None
         self.part, self.floor, self.storey, self.covered = "outdoor", False, 1, False
 
@@ -123,7 +125,7 @@ def same_name_collections(collection):
 
 # ----------------------------------------------------------------------------------------------------- stairs
 def hull(points):
-    """The convex hull's triangles, looking outwards."""
+    """The convex hull's triangles, looking outwards (Blender's corner order)."""
     import bmesh
     mesh = bmesh.new()
     try:
@@ -211,10 +213,23 @@ class Building:
         return Vector([max(p[a] for f in self.drawn + self.solid for p in f.points) for a in range(3)])
 
 
+def inside_out(faces):
+    """Whether an object's faces close it all round and show their backs to the outside."""
+    edges, volume, origin = {}, 0.0, faces[0].points[0]
+    for face in faces:
+        a, b, c = [p - origin for p in face.points]
+        volume += a.dot(c.cross(b))
+        corners = [tuple(round(v, 3) for v in p) for p in (a, b, c)]
+        for p, q in zip(corners, corners[1:] + corners[:1]):
+            edges[p, q] = edges.get((p, q), 0) + 1
+            edges[q, p] = edges.get((q, p), 0) - 1
+    return volume < -1e-3 and not any(edges.values())
+
+
 def read_collection(collection):
     building = Building(collection)
     warnings = building.warnings
-    to_game = geometry_out.game_from_world()
+    to_game = geometry_out.game_as_seen()
     objects = building_objects(collection)
     roles = {o: object_role(o) for o in objects}
     meshes = [o for o in objects if o.type == "MESH" and roles[o] != "IGNORE"]
@@ -232,8 +247,12 @@ def read_collection(collection):
             building.inside.append((Vector([min(c[a] for c in corners) for a in range(3)]),
                                     Vector([max(c[a] for c in corners) for a in range(3)])))
 
+    swapped = [o.name for o in meshes if o.get(geometry_in.MODEL_VMSP_REST) and not o.get(geometry_in.OBJECT_AS_SHOWN)]
+    if swapped:
+        warnings.append("imported without \"For a building\", so left and right are swapped and the faces show their backs: "
+                        "import it again with it: " + ", ".join(swapped[:4]) + (" ..." if len(swapped) > 4 else ""))
     stairs, flat = {}, {}
-    for obj, material, corners in geometry_out.static_triangles(meshes):
+    for obj, material, corners in geometry_out.static_triangles(meshes, as_seen=True):
         face = Face(obj, material, corners)
         if face.normal is None:
             flat[obj.name] = flat.get(obj.name, 0) + 1
@@ -256,10 +275,17 @@ def read_collection(collection):
         building.solid.append(face)
     for obj, points in stairs.items():
         for triangle in ramp(obj.name, points, warnings):
-            face = Face(obj, None, [(p, None, (0.0, 0.0), None) for p in triangle])
+            face = Face(obj, None, [(p, None, (0.0, 0.0), None) for p in reversed(triangle)])
             if face.normal is not None:
                 face.floor = face.normal.y >= 0.3
                 building.solid.append(face)
+    by_object = {}
+    for face in building.drawn:
+        by_object.setdefault(face.obj, []).append(face)
+    turned = [obj.name for obj, faces in by_object.items() if inside_out(faces)]
+    if turned:
+        warnings.append("inside out (floors look down, walls show their backs): turn them round in Edit Mode with Mesh > Normals > "
+                        "Recalculate Outside: " + ", ".join(turned[:6]) + (" ..." if len(turned) > 6 else ""))
     if flat:
         warnings.append("faces without any area were left out: " + ", ".join(f"{n} ({c})" for n, c in sorted(flat.items())[:4]))
     if not building.solid:
@@ -430,7 +456,8 @@ def inside_boxes(building):
                 if y1 - y0 > 0.3:
                     result[n].append((Vector((low.x, y0, low.z)), Vector((high.x, y1, high.z))))
             continue
-        faces = [f for f in building.solid if f.floor and
+        # (A floor under the open sky is left out: a flat roof must not hide the room under it here.)
+        faces = [f for f in building.solid if f.floor and f.covered and
                  (f.storey == n + 1 or (f.storey == n and max(p.y for p in f.points) > bottoms[n]))]
         cells = [cell for cell, y in cells_of(faces, CELL).items()
                  if enclosed(building, Vector(((cell[0] + 0.5) * CELL, y, (cell[1] + 0.5) * CELL)))]
@@ -512,6 +539,12 @@ def zone_lines(number, low, high, inside):
             f'build_objectname "Zone#{number:3d}" {number}']
 
 
+def collision_name(stem):
+    """The game takes a model's collision by this name; a .cms of any other name stays without effect, whatever the
+    .bld says (tried in the game)."""
+    return f"collision_{stem}.cms"
+
+
 def bld_text(building, stem, inside, ground, ways, with_collision):
     low, high = building.low(), building.high()
     lines = [f"build_global_boundingbox {low.x:.6f} {low.y:.6f} {low.z:.6f} {high.x:.6f} {high.y:.6f} {high.z:.6f} ",
@@ -522,7 +555,7 @@ def bld_text(building, stem, inside, ground, ways, with_collision):
     lines += ways
     lines.append(f'build_start_mesh "{stem}.bms"')
     if with_collision:
-        lines.append(f'build_object_colmesh "{stem}.cms"')
+        lines.append(f'build_object_colmesh "{collision_name(stem)}"')
     lines += ["build_main_building", "build_objectflag 1", "build_zero_coords",
               "build_properties 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000",
               f'build_objectname "{stem}#  1" 0', ""]
@@ -617,7 +650,7 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
                 kinds.setdefault(collision_kind(face, files > 1 and face.storey > 1), []).append(
                     tuple(tuple(p) for p in face.points))
         if kinds:
-            with open(path + ".cms", "wb") as file:
+            with open(os.path.join(folder, collision_name(stem)), "wb") as file:
                 file.write(cms.write(cms.build(kinds)))
         boxes = [box for storey in (inside if last else inside[:number]) for box in storey]
         with open(path + ".bld", "w", encoding="cp1251", newline="") as file:

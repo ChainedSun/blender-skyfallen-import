@@ -30,6 +30,7 @@ MATERIAL_NAME = "dom_name"          # the name the model gave the material (its 
 MODEL_VMSP_REST = "dom_vmsp_rest"
 VMSP_BLOCK = re.compile(r"fxmaterial_\w+\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}")
 BONE_REST = "dom_rest"
+OBJECT_AS_SHOWN = "dom_as_shown"   # a static model imported "For a building": left, right and front as in the game
 
 
 def model_base(path):
@@ -513,6 +514,15 @@ def read(file, operation):
     model_name = os.path.splitext(os.path.basename(operation.filepath))[0]
     to_blender = axis_conversion(from_forward="Z", from_up="Y").to_4x4()
 
+    # "For a building": a static model as the game shows it. The game's space is mirrored against Blender's, and its
+    # models' faces run the other way round: taken over as they are (the import's way so far), letters read
+    # backwards and every face shows its back. Mirrored, both come right.
+    as_shown = not sf_geom.bones and getattr(operation, "as_shown", False)
+    if as_shown:
+        for vertex in sf_geom.vertices:
+            vertex.pos = (-vertex.pos[0], *vertex.pos[1:])
+            vertex.normal = (vertex.normal[0], -vertex.normal[1], -vertex.normal[2])
+
     # A skinned model hangs under its armature (which carries the axis change); a static one has none.
     root = None
     if sf_geom.bones:
@@ -777,6 +787,8 @@ def read(file, operation):
         modifier.use_bone_envelopes = False
     else:
         obj.matrix_world = to_blender
+        if as_shown:
+            obj[OBJECT_AS_SHOWN] = True
         rest = VMSP_BLOCK.sub("", vmsp_whole).strip()
         if rest:
             obj[MODEL_VMSP_REST] = rest

@@ -29,8 +29,9 @@ GUIDE = (
     ("Size and place", (
         "1 unit here = 1 unit there; a person is 1.8 tall.",
         "The ground is Z = 0, the house is placed by",
-        "Blender's origin. Doors: 1.2 wide or more, 2.2",
-        "high. Rooms: 2.8 high or more.")),
+        "Blender's origin. Doors: 1.4 wide or more, 2.2",
+        "high. Rooms: 2.8 high or more. Letters and left",
+        "and right come out as you see them here.")),
     ("Floor, wall, roof", (
         "Floor: every face that looks up, up to a slope",
         "of 50 degrees. Wall: every other face. Nothing",
@@ -45,7 +46,7 @@ GUIDE = (
         "Each straight flight is an object of its own,",
         "named \"stairs...\" (or set to Stairs). It looks as",
         "you made it; the feet get a smooth ramp.",
-        "Not steeper than 45 degrees, 1.2 wide or more.",
+        "Not steeper than 45 degrees, 1.4 wide or more.",
         "Leave 2 units of room above the steps: cut the",
         "hole in the floor above large enough.")),
     ("Storeys", (
@@ -59,6 +60,11 @@ GUIDE = (
         "pixels) is written with the building. A .dds is",
         "taken as one of the game's own, by its name.",
         "No picture: the colour is used. Emission glows.")),
+    ("Parts of the game's own models", (
+        "File > Import, with \"For a building\" switched on:",
+        "then they look here as in the game and can go into",
+        "your building. (Without it they come in mirrored,",
+        "which is right only for changing that model.)")),
 )
 
 

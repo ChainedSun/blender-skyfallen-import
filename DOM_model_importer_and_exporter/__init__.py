@@ -44,6 +44,12 @@ class ImportGeometry(Operator, ImportHelper):
                     "zoltar_*.bsa) with as many bones as its skeleton, each as its own action (needs the DoM .bsa importer)",
         default=True,
     )
+    as_shown: BoolProperty(
+        name="For a building",
+        description="Show a static model as the game does: without this its left and right are swapped (letters read "
+                    "backwards), which \"DoM Model\" swaps back when it exports. \"DoM Building\" needs it on",
+        default=False,
+    )
 
     def execute(self, context):
         print("Importing file", self.filepath)
