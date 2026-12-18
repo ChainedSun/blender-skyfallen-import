@@ -6,7 +6,7 @@ material.dom_building. What they do is in building.py.
 import os
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 
 # The guide, as the panel shows it: (heading, lines). Short lines: the side bar is narrow.
@@ -21,11 +21,15 @@ GUIDE = (
         "5. Folder: one of your own in the game's",
         "    mods\\LooseFiles. Then \"Write the building\".",
         "6. Restart the game (it looks for new files when",
-        "    it starts), open the level editor, tab",
-        "    \"Place a new building or model\", search the",
-        "    name, click it into the world. More than one",
-        "    file (house.bld, house_2.bld)? Place them all",
-        "    at the same spot with the same turn.")),
+        "    it starts). In a level: Ctrl + E, the map",
+        "    editor. Search for the name on the left, click",
+        "    it, click into the world. Not in the list?",
+        "    Tick \"what no level uses, too\".",
+        "7. \"Show it in the game\". A house with doors: let",
+        "    it make the world new, or they stay shut.",
+        "Written again later? Restart the game; the level",
+        "keeps the house where it stands. The examples",
+        "below show everything that is told here.")),
     ("Size and place", (
         "1 unit here = 1 unit there; a person is 1.8 tall.",
         "The ground is Z = 0, the house is placed by",
@@ -53,8 +57,31 @@ GUIDE = (
         "Found by themselves: floors with something over",
         "them, 1.8 apart or more. Tall outer walls are cut",
         "at each storey for the game, not in your file.",
-        "\"Hide the storeys above\" writes one file more",
-        "for every storey more.")),
+        "\"Hide the storeys above\": what is over the player",
+        "goes out of sight, with everyone and everything",
+        "that stands there. It writes one file more for",
+        "every storey more (house.bld, house_2.bld ...);",
+        "you place only house.bld, the others come with it.")),
+    ("Lamps", (
+        "A Blender light in the collection is a lamp in",
+        "the game. Its place and its colour count, and",
+        "\"Reaches\" below; Blender's power, size and kind",
+        "do not: it shines to all sides. \"Flame\" adds the",
+        "game's fire and its sound, and it flickers. Shape",
+        "the lamp or torch itself as a mesh of the house.",
+        "Inside it is dark by day, too: give every room one.")),
+    ("Doors that open", (
+        "A mesh named \"door...\" (or set to it), shut, as an",
+        "object of its own. It turns round its origin: put",
+        "the 3D cursor on the hinge, then Object > Set",
+        "Origin > Origin to 3D Cursor. Try it here: R, Z,",
+        "90, and take it back. \"Opens by\" is that number,",
+        "negative for the other way. A handle: parent it",
+        "to the door (Ctrl + P). It opens for everyone who",
+        "comes within 2 units and shuts behind them.",
+        "Leave a small gap to the frame and the floor.",
+        "\"door frame\" and \"doorstep\" are no doors. Before",
+        "a front door the Empty \"entrance\" is still needed.")),
     ("Pictures", (
         "A material's Base Color picture (256, 512, 1024",
         "pixels) is written with the building. A .dds is",
@@ -73,7 +100,7 @@ class DomBuildingCollection(PropertyGroup):
     hide_storeys: BoolProperty(
         name="Hide the storeys above", default=True,
         description="While the player is on one storey, everything above it goes away, not only the roof. Writes one .bld more "
-                    "for every storey more; all of them are placed at the same spot")
+                    "for every storey more; only the first is placed, the others come with it")
     walk_points: BoolProperty(
         name="Creatures can walk inside", default=True,
         description="Work out the points creatures find their way by on the floors and stairs, with the entrances as doors")
@@ -85,10 +112,11 @@ class DomBuildingCollection(PropertyGroup):
 
 class DomBuildingObject(PropertyGroup):
     role: EnumProperty(name="This object is", default="AUTO", items=(
-        ("AUTO", "As its name says", "\"stairs...\", \"roof...\", and Empties \"entrance...\" and \"inside...\"; anything else is an ordinary part"),
+        ("AUTO", "As its name says", "\"stairs...\", \"roof...\", \"door...\", and Empties \"entrance...\" and \"inside...\"; anything else is an ordinary part"),
         ("NORMAL", "An ordinary part", "Seen, and it stops the player"),
         ("STAIRS", "Stairs", "One straight flight: seen as it is, walked on as a smooth ramp"),
         ("ROOF", "Roof", "Goes away while the player is inside"),
+        ("DOOR", "Door that opens", "Turns round its origin (the hinge) when somebody comes near; a handle parented to it turns with it"),
         ("LOOKS", "Only seen", "The player walks through it (curtains, plants, small things)"),
         ("COLLISION", "Only collision", "Not seen; it stops the player (a simple shape in place of a detailed one)"),
         ("ENTRANCE", "Entrance (an Empty)", "On the ground before a door: creatures come in here"),
@@ -98,6 +126,18 @@ class DomBuildingObject(PropertyGroup):
     storey: IntProperty(
         name="Storey", default=0, min=0, max=20,
         description="The storey the object belongs to, 1 the lowest. 0: worked out from its height")
+    opens: FloatProperty(
+        name="Opens by", default=90.0, min=-180.0, max=180.0, subtype="NONE", precision=0,
+        description="Degrees the door turns round its origin, as Blender counts them (R, Z, 90). Negative: the other way")
+    reach: FloatProperty(
+        name="Reaches", default=8.0, min=1.0, max=60.0, precision=1,
+        description="How far the lamp's light goes. (Blender's power does not count in the game, its colour does)")
+    flicker: BoolProperty(name="Flickers", default=False, description="As a torch or a candle does")
+    flame: EnumProperty(name="Flame", default="NONE", items=(
+        ("NONE", "None", "Only light: a lantern, a lamp, a window"),
+        ("SMALL", "Small, as a torch's", "The game's flame and crackling just under the light's place; flickers"),
+        ("LARGE", "Large, as a fire's", "The game's large flames and crackling just under the light's place; flickers"),
+    ))
 
 
 class DomBuildingMaterial(PropertyGroup):
@@ -160,6 +200,19 @@ class DOM_OT_example_house(Operator):
     def execute(self, context):
         from . import building_example
         collection = building_example.make(context)
+        self.report({"INFO"}, f'Made the collection "{collection.name}"')
+        return {"FINISHED"}
+
+
+class DOM_OT_example_tower(Operator):
+    bl_idname = "dom.example_tower"
+    bl_label = "Make the example of three storeys"
+    bl_description = "A house of three storeys with doors that open, a torch and two lamps, in a new collection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        from . import building_example
+        collection = building_example.make_tower(context)
         self.report({"INFO"}, f'Made the collection "{collection.name}"')
         return {"FINISHED"}
 
@@ -249,6 +302,7 @@ class DOM_PT_building(BuildingPanel, Panel):
             wrapped(layout, "Choose the house's collection in the Outliner, then:", context)
             layout.operator(DOM_OT_mark_building.bl_idname, icon="HOME")
             layout.operator(DOM_OT_example_house.bl_idname, icon="MESH_CUBE")
+            layout.operator(DOM_OT_example_tower.bl_idname, icon="MESH_CUBE")
             return
         from .building import file_name
         settings = collection.dom_building
@@ -279,12 +333,23 @@ class DOM_PT_building_object(BuildingPanel, Panel):
         obj = context.object
         names = {item.identifier: item.name for item in DomBuildingObject.bl_rna.properties["role"].enum_items}
         layout.label(text=obj.name, icon="OBJECT_DATA")
+        if obj.type == "LIGHT":
+            layout.label(text="A lamp: its place and colour count")
+            layout.prop(obj.dom_building, "reach")
+            layout.prop(obj.dom_building, "flame")
+            row = layout.row()
+            row.enabled = obj.dom_building.flame == "NONE"
+            row.prop(obj.dom_building, "flicker")
+            return
         layout.prop(obj.dom_building, "role", text="")
         if obj.dom_building.role == "AUTO":
             layout.label(text="Now: " + names[object_role(obj)].lower())
         if obj.type != "MESH":
             return
-        layout.prop(obj.dom_building, "storey")
+        if object_role(obj) == "DOOR":
+            layout.prop(obj.dom_building, "opens")
+        else:
+            layout.prop(obj.dom_building, "storey")
         material = obj.active_material
         if material is not None:
             layout.separator()
@@ -308,6 +373,7 @@ class DOM_PT_building_guide(BuildingPanel, Panel):
             for line in lines:
                 column.label(text=line)
         self.layout.operator(DOM_OT_example_house.bl_idname, icon="MESH_CUBE")
+        self.layout.operator(DOM_OT_example_tower.bl_idname, icon="MESH_CUBE")
 
 
 def menu_export(self, context):
@@ -315,7 +381,7 @@ def menu_export(self, context):
 
 
 CLASSES = (DomBuildingCollection, DomBuildingObject, DomBuildingMaterial, DOM_OT_mark_building, DOM_OT_example_house,
-           ExportDomBuilding, DOM_PT_building, DOM_PT_building_object, DOM_PT_building_guide)
+           DOM_OT_example_tower, ExportDomBuilding, DOM_PT_building, DOM_PT_building_object, DOM_PT_building_guide)
 
 
 def register():

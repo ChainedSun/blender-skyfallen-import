@@ -121,17 +121,47 @@ def material(name, image=None, colour=(0.5, 0.5, 0.5)):
     return result
 
 
+def add_roof(collection, top, tiles):
+    """Two slopes and the triangles at both ends."""
+    roof = Boxes()
+    x0, x1, y0, y1, z, ridge = LEFT - 0.5, RIGHT + 0.5, FRONT - 0.6, BACK + 0.6, top - 0.3, top + 2.6
+    roof.vertices = [(x0, y0, z), (x1, y0, z), (x1, 0, ridge), (x0, 0, ridge), (x1, y1, z), (x0, y1, z)]
+    roof.face((0, 1, 2, 3))
+    roof.face((3, 2, 4, 5))
+    roof.vertices += [(LEFT, FRONT, top), (LEFT, BACK, top), (LEFT, 0, ridge - 0.1), (RIGHT, FRONT, top), (RIGHT, BACK, top), (RIGHT, 0, ridge - 0.1)]
+    roof.face((6, 8, 7))
+    roof.face((9, 10, 11))
+    roof.vertices += [(v[0], v[1], v[2] - 0.12) for v in roof.vertices[:6]]
+    roof.face((15, 14, 13, 12))
+    roof.face((17, 16, 14, 15))
+    roof.object(collection, "roof", tiles)
+
+
+def add_entrance(collection, x):
+    """The Empty on the ground before the door in the front wall: creatures come in here."""
+    entrance = bpy.data.objects.new("entrance", None)
+    entrance.location = (x, FRONT - 1.5, 0.0)
+    entrance.empty_display_type = "SINGLE_ARROW"
+    collection.objects.link(entrance)
+
+
+def materials():
+    """Stone, plaster, boards, the steps' wood and the roof's tiles."""
+    stone = material("example walls", picture("example_stone.png", bricks(256, (0.62, 0.58, 0.50), (0.40, 0.37, 0.32), 8, 4, 1)))
+    plaster = material("example walls above", picture("example_plaster.png", bricks(256, (0.78, 0.70, 0.55), (0.45, 0.30, 0.18), 2, 1, 2)))
+    boards = material("example boards", picture("example_boards.png", bricks(256, (0.45, 0.30, 0.17), (0.20, 0.13, 0.08), 8, 1, 3)))
+    steps = material("example steps", colour=(0.22, 0.12, 0.05))
+    tiles = material("roof tiles", picture("example_tiles.png", bricks(256, (0.50, 0.20, 0.13), (0.28, 0.10, 0.07), 8, 8, 4)))
+    return stone, plaster, boards, steps, tiles
+
+
 def make(context, name="dom_example_house"):
     """Makes the house in a new collection and marks it as a building."""
     collection = bpy.data.collections.new(name)
     context.scene.collection.children.link(collection)
     collection.dom_building.is_building = True
 
-    stone = material("example walls", picture("example_stone.png", bricks(256, (0.62, 0.58, 0.50), (0.40, 0.37, 0.32), 8, 4, 1)))
-    plaster = material("example walls above", picture("example_plaster.png", bricks(256, (0.78, 0.70, 0.55), (0.45, 0.30, 0.18), 2, 1, 2)))
-    boards = material("example boards", picture("example_boards.png", bricks(256, (0.45, 0.30, 0.17), (0.20, 0.13, 0.08), 8, 1, 3)))
-    steps = material("example steps", colour=(0.22, 0.12, 0.05))
-    tiles = material("roof tiles", picture("example_tiles.png", bricks(256, (0.50, 0.20, 0.13), (0.28, 0.10, 0.07), 8, 8, 4)))
+    stone, plaster, boards, steps, tiles = materials()
     sign = material("example sign", picture("example_sign.png", letters("DOM", (0.9, 0.85, 0.7), (0.15, 0.1, 0.4))))
 
     # Storey 1: floor, outer walls (a door in front, a window on the right), a wall between with a way through.
@@ -174,19 +204,7 @@ def make(context, name="dom_example_house"):
     rail.add(STAIR_LEFT - 0.1, STAIR_FRONT - 0.1, FLOOR_2, STAIR_LEFT, BACK - WALL, FLOOR_2 + 1.0)
     rail.object(collection, "rail", steps)
 
-    # The roof: two slopes and the triangles at both ends.
-    roof = Boxes()
-    x0, x1, y0, y1, z, ridge = LEFT - 0.5, RIGHT + 0.5, FRONT - 0.6, BACK + 0.6, TOP - 0.3, TOP + 2.6
-    roof.vertices = [(x0, y0, z), (x1, y0, z), (x1, 0, ridge), (x0, 0, ridge), (x1, y1, z), (x0, y1, z)]
-    roof.face((0, 1, 2, 3))
-    roof.face((3, 2, 4, 5))
-    roof.vertices += [(LEFT, FRONT, TOP), (LEFT, BACK, TOP), (LEFT, 0, ridge - 0.1), (RIGHT, FRONT, TOP), (RIGHT, BACK, TOP), (RIGHT, 0, ridge - 0.1)]
-    roof.face((6, 8, 7))
-    roof.face((9, 10, 11))
-    roof.vertices += [(v[0], v[1], v[2] - 0.12) for v in roof.vertices[:6]]
-    roof.face((15, 14, 13, 12))
-    roof.face((17, 16, 14, 15))
-    roof.object(collection, "roof", tiles)
+    add_roof(collection, TOP, tiles)
 
     # A sign beside the door: the letters must be readable in the game.
     board = Boxes()
@@ -194,8 +212,123 @@ def make(context, name="dom_example_house"):
     board.faces, board.uvs = [(0, 1, 2, 3)], [(0, 0), (1, 0), (1, 1), (0, 1)]
     board.object(collection, "sign", sign).dom_building.role = "LOOKS"
 
-    entrance = bpy.data.objects.new("entrance", None)
-    entrance.location = (-1.2, FRONT - 1.5, 0.0)
-    entrance.empty_display_type = "SINGLE_ARROW"
-    collection.objects.link(entrance)
+    add_entrance(collection, -1.2)
+    return collection
+
+
+# ---------------------------------------------------------------------------------------- the house of three storeys
+TOWER_FLOORS = (0.2, 3.2, 6.2)
+TOWER_TOP = 9.0
+TOWER_WALL = 3.0          # the wall between the two rooms
+
+
+def door(collection, name, hinge, along, width, height, material, opens):
+    """A door, shut: its origin is its hinge, and it goes from there along X ("x") or Y ("y"). With a handle that hangs on it."""
+    leaf = Boxes()
+    if along == "x":
+        leaf.add(0, -0.05, 0.02, width, 0.05, height)
+    else:
+        leaf.add(-0.05, 0, 0.02, 0.05, width, height)
+    result = leaf.object(collection, name, material)
+    result.location = hinge
+    result.dom_building.opens = opens
+    knob = Boxes()
+    place = (width - 0.2, 0) if along == "x" else (0, width - 0.2)
+    knob.add(place[0] - 0.12, place[1] - 0.12, 1.0, place[0] + 0.12, place[1] + 0.12, 1.12)
+    handle = knob.object(collection, f"handle of {name}", material)
+    handle.parent = result
+    return result
+
+
+def lamp(collection, name, place, colour, reach, flame="NONE"):
+    """A Blender light. In the game its place, its colour, how far it reaches and its flame count."""
+    data = bpy.data.lights.new(name, "POINT")
+    data.color, data.energy = colour, 100
+    result = bpy.data.objects.new(name, data)
+    result.location = place
+    result.dom_building.reach, result.dom_building.flame = reach, flame
+    collection.objects.link(result)
+    return result
+
+
+def make_tower(context, name="dom_example_tower"):
+    """Three storeys of 12 x 9 units with a door that opens, one more upstairs, a torch, two lamps and two flights of
+    stairs: the first along the back wall to the right, the second along the front wall to the left.
+
+      storey 1: one room, the front door at x -0.8 to 0.8        storey 2 and 3: a wall at x 3 (on 2 with a door in it)
+    """
+    collection = bpy.data.collections.new(name)
+    context.scene.collection.children.link(collection)
+    collection.dom_building.is_building = True
+    stone, plaster, boards, steps, tiles = materials()
+    first, second, third = TOWER_FLOORS
+    length = STEPS * TREAD
+    up_1 = (STAIR_LEFT, STAIR_FRONT, STAIR_LEFT + length, BACK - WALL)              # the stairs seen from above: x, y, x, y
+    up_2 = (1.0 - length, FRONT + WALL, 1.0, FRONT + WALL + STAIR_WIDTH)
+
+    def floor(number, height, hole=None):
+        boxes = Boxes()
+        low = height - 0.2
+        if hole is None:
+            boxes.add(LEFT, FRONT, low, RIGHT, BACK, height)
+            boxes.add(-1.0, FRONT - 0.8, low, 1.0, FRONT, height - 0.1)             # the doorstep
+        else:
+            x0, y0, x1, y1 = hole
+            boxes.add(LEFT, FRONT, low, RIGHT, y0, height)
+            boxes.add(LEFT, y1, low, RIGHT, BACK, height)
+            boxes.add(LEFT, y0, low, x0, y1, height)
+            boxes.add(x1, y0, low, RIGHT, y1, height)
+        boxes.object(collection, f"floor {number}", boards)
+
+    def walls(number, bottom, top, material, front=(), back=(), left=(), right=(), between=None):
+        boxes = Boxes()
+        boxes.wall("x", FRONT, LEFT, RIGHT, bottom, top, front)
+        boxes.wall("x", BACK - WALL, LEFT, RIGHT, bottom, top, back)
+        boxes.wall("y", LEFT, FRONT + WALL, BACK - WALL, bottom, top, left)
+        boxes.wall("y", RIGHT - WALL, FRONT + WALL, BACK - WALL, bottom, top, right)
+        if between is not None:
+            boxes.wall("y", TOWER_WALL, FRONT + WALL, BACK - WALL, bottom, top, between)
+        boxes.object(collection, f"walls {number}", material)
+
+    def flight(number, bottom, stairs, to_right):
+        x0, y0, x1, y1 = stairs
+        boxes = Boxes()
+        for n in range(STEPS):
+            x = x0 + n * TREAD if to_right else x1 - (n + 1) * TREAD
+            boxes.add(x, y0, bottom, x + TREAD, y1, bottom + (n + 1) * RISE)
+        boxes.object(collection, f"stairs {number}", steps)
+
+    def rail(number, height, hole, front, left):
+        """Along the open side of the hole, and at the end where the stairs are still low."""
+        x0, y0, x1, y1 = hole
+        boxes = Boxes()
+        boxes.add(x0, *((y0 - 0.1, height, x1, y0) if front else (y1, height, x1, y1 + 0.1)), height + 1.0)
+        boxes.add(*((x0 - 0.1, y0, height, x0, y1) if left else (x1, y0, height, x1 + 0.1, y1)), height + 1.0)
+        boxes.object(collection, f"rail {number}", steps)
+
+    floor(1, first)
+    walls(1, first, second - 0.2, stone, front=[(-0.8, 0.8, first, first + 2.4)], right=[(-1.0, 1.0, 1.2, 2.4)])
+    flight(1, first, up_1, True)
+    floor(2, second, up_1)
+    walls(2, second, third - 0.2, plaster, back=[(1.5, 2.7, second + 1, second + 2.2)], left=[(-1.0, 1.0, second + 1, second + 2.2)],
+          between=[(-0.8, 0.8, second, second + 2.4)])
+    rail(2, second, up_1, front=True, left=True)
+    flight(2, second, up_2, False)
+    floor(3, third, up_2)
+    walls(3, third, TOWER_TOP, plaster, front=[(2.0, 3.5, third + 1, third + 2.2)], left=[(-1.0, 1.0, third + 1, third + 2.2)],
+          right=[(-1.0, 1.0, third + 1, third + 2.2)])
+    rail(3, third, up_2, front=False, left=False)
+    add_roof(collection, TOWER_TOP, tiles)
+
+    # The doors: both hang at the left end of their opening, seen from the side they open to.
+    door(collection, "door front", (-0.78, FRONT + 0.15, first), "x", 1.56, 2.36, steps, 90)
+    door(collection, "door upstairs", (TOWER_WALL + 0.15, -0.78, second), "y", 1.56, 2.36, steps, -90)
+    # The lamps: a torch below, a warm lamp on storey 2, a blue one on storey 3.
+    bracket = Boxes()
+    bracket.add(4.5, BACK - WALL - 0.3, first + 1.2, 4.7, BACK - WALL, first + 1.5)
+    bracket.object(collection, "bracket of the torch", steps)
+    lamp(collection, "torch", (4.6, BACK - WALL - 0.2, first + 2.0), (1.0, 0.45, 0.12), 9, "SMALL")
+    lamp(collection, "lamp", (0.0, 0.5, third - 0.6), (1.0, 0.8, 0.5), 8)
+    lamp(collection, "lamp blue", (2.0, 1.0, third + 2.0), (0.1, 0.25, 1.0), 9)
+    add_entrance(collection, 0.0)
     return collection

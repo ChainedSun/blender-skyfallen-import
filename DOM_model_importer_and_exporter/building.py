@@ -3,7 +3,7 @@
 A building is a .bld (a text file of the game) that names its model (.bms + .vmsp), its collision (.cms) and says
 where its inside is and which ways creatures walk in it. This module makes all of them from the meshes of one
 collection. What the person sets in Blender is in building_panel.py (object, material and collection settings),
-the walk points are in building_ways.py, the formats in cms.py and export_geometry.py; the game's side is
+the walk points are in building_ways.py, lamps and doors in building_things.py, the formats in cms.py and export_geometry.py; the game's side is
 written down in DOM-SecondDawn, Notes/maps.md.
 
 What becomes of what
@@ -24,6 +24,10 @@ Storeys
     house_<n>.bld  nothing; as its "roof": the real roof.    Inside = storeys 1 to n.
   On storey 1 all of them fade, on storey 2 all but the first, and so on. All floors to stand on and the walk
   points are in the first. With one storey, or with the option off, it is the one file.
+  A level names house.bld alone: our DLL (DOM-SecondDawn, building-storeys.cpp) reads the line "#dom_building storeys
+  <n>" in it and puts the others at the same spot. Every file but the last also has boxes named ZONE_ABOVE over the
+  storey it hides: the DLL hides the creatures and things in them together with it (the game would leave them
+  standing in the air).
 """
 import os
 import re
@@ -32,6 +36,7 @@ import bpy
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from . import building_things as things
 from . import building_ways
 from . import cms
 from . import dds
@@ -45,6 +50,9 @@ STOREY_AREA = 6.0             # a floor of less covered area is no storey of its
 SLAB = 0.8                    # how far below a floor its underside is looked for
 CELL = 0.5                    # grid of the inside boxes
 FAR_FROM_ORIGIN = 60.0
+MARK = "#dom_building"        # begins the line by which the DLL knows our files (a comment to the game)
+ZONE_ABOVE = "dom_storey_above"
+MOST_STOREYS = 20
 
 
 class BuildingError(Exception):
@@ -95,9 +103,12 @@ def object_role(obj):
     if role != "AUTO":
         return role
     name = obj.name.lower()
+    if obj.type == "LIGHT":
+        return "LAMP"
     if obj.type == "EMPTY":
         return "ENTRANCE" if name.startswith(("entrance", "door")) else "INSIDE" if name.startswith("inside") else "IGNORE"
-    return "STAIRS" if name.startswith("stairs") else "ROOF" if name.startswith("roof") else "NORMAL"
+    return ("STAIRS" if name.startswith("stairs") else "ROOF" if name.startswith("roof") else
+            "DOOR" if things.is_door_name(name) else "NORMAL")
 
 
 def material_part(material):
@@ -112,8 +123,8 @@ def material_part(material):
 
 
 def building_objects(collection):
-    """The collection's objects that count: meshes and empties not switched off for renders (the camera icon)."""
-    return [o for o in collection.all_objects if o.type in ("MESH", "EMPTY") and not o.hide_render]
+    """The collection's objects that count: meshes, empties and lights not switched off for renders (the camera icon)."""
+    return [o for o in collection.all_objects if o.type in ("MESH", "EMPTY", "LIGHT") and not o.hide_render]
 
 
 def same_name_collections(collection):
@@ -197,6 +208,7 @@ class Building:
         self.warnings = []
         self.drawn, self.solid = [], []      # faces
         self.entrances, self.inside = [], [] # (name, place); (low corner, high corner)
+        self.lamps, self.doors = [], []      # (Blender object, place); building_things.Door
         self.floors = []                     # the storeys' floor heights, lowest first
         self.cuts = []                       # cuts[n] = height where storey n + 2 begins
         self.tree = None                     # of the solid faces
@@ -235,10 +247,15 @@ def read_collection(collection):
     meshes = [o for o in objects if o.type == "MESH" and roles[o] != "IGNORE"]
     if not meshes:
         raise BuildingError(f'The collection "{collection.name}" holds no mesh: put the house\'s objects into it')
+    doors = {}
     for obj in objects:
+        matrix = to_game @ obj.matrix_world
+        if obj.type == "LIGHT" and roles[obj] != "IGNORE":
+            building.lamps.append((obj, matrix.translation.copy()))
+        elif obj.type == "MESH" and roles[obj] == "DOOR":
+            doors[obj] = things.Door(obj, matrix.translation.copy())
         if obj.type != "EMPTY":
             continue
-        matrix = to_game @ obj.matrix_world
         if roles[obj] == "ENTRANCE":
             building.entrances.append((obj.name, matrix.translation.copy()))
         elif roles[obj] == "INSIDE":
@@ -258,6 +275,11 @@ def read_collection(collection):
             flat[obj.name] = flat.get(obj.name, 0) + 1
             continue
         role = roles[obj]
+        door = doors.get(things.door_of(obj, roles))
+        if door is not None:                 # not a part of the house: nothing below looks at it
+            if role != "COLLISION":
+                door.faces.append(face)
+            continue
         face.part = "roof" if role == "ROOF" else material_part(material)
         if role != "COLLISION":
             building.drawn.append(face)
@@ -288,6 +310,9 @@ def read_collection(collection):
                         "Recalculate Outside: " + ", ".join(turned[:6]) + (" ..." if len(turned) > 6 else ""))
     if flat:
         warnings.append("faces without any area were left out: " + ", ".join(f"{n} ({c})" for n, c in sorted(flat.items())[:4]))
+    building.doors = sorted((door for door in doors.values() if door.faces), key=lambda door: door.obj.name)
+    for door in building.doors:
+        door.check(warnings)
     if not building.solid:
         raise BuildingError("Nothing stops the player: every object or material is set to have no collision")
     if not any(f.floor for f in building.solid):
@@ -347,9 +372,13 @@ def find_storeys(building, stairs):
     if not building.floors:
         building.floors.append(min(f.middle().y for f in floors))
     for height in building.floors[1:]:
-        under = [(f.middle().y, f.area()) for f in building.solid
-                 if f.normal.y < -0.9 and height - SLAB < f.middle().y < height - 0.02]
-        building.cuts.append(min(y for y, _a in under) if sum(a for _y, a in under) >= 1.0 else height - 0.2)
+        under = {}           # height: area of the faces that look down there (the floor's underside; lintels and sills, too)
+        for face in building.solid:
+            y = face.middle().y
+            if face.normal.y < -0.9 and height - SLAB < y < height - 0.02:
+                under[round(y, 2)] = under.get(round(y, 2), 0.0) + face.area()
+        large = [y for y, area in under.items() if area >= max(1.0, 0.3 * max(under.values()))]
+        building.cuts.append(min(large) if large else height - 0.2)
 
     start = {obj: min(p.y for p in points) for obj, points in stairs.items()}
 
@@ -523,16 +552,27 @@ class Pictures:
 
 
 # ------------------------------------------------------------------------------------------------------- files
-def zone_lines(number, low, high, inside):
-    """One zone of the .bld: an inside box (the 4th flag: standing in it is being inside; 64 as the academy's
-    rooms have) or a box of the ground the house stands on ("size box")."""
+def above_boxes(building, storey):
+    """The boxes over the floors of a storey, from its underside to the next one's: who is in them is on it."""
+    bottom = building.cuts[storey - 2]
+    top = building.cuts[storey - 1] if storey <= len(building.cuts) else building.high().y + 1
+    cells = cells_of([f for f in building.drawn + building.solid if f.storey == storey and f.part != "roof" and
+                      abs(f.normal.y) > 0.5], 1.0)
+    return [(Vector((x0 - 0.5, bottom, z0 - 0.5)), Vector((x1 + 0.5, top, z1 + 0.5))) for x0, z0, x1, z1 in rectangles(cells)]
+
+
+def zone_lines(number, low, high, kind):
+    """One zone of the .bld. "inside": standing in it is being inside (the 4th flag; 64 as the academy's rooms have).
+    "ground": the house stands on it ("size box"). "above": nothing to the game, only a place with a name."""
+    inside, size_box = kind == "inside", int(kind == "ground")
+    zone_name = ZONE_ABOVE if kind == "above" else ""
     w, h, d = high - low
     corners = [(0, 0, 0), (0, h, 0), (w, h, 0), (w, 0, 0), (0, 0, d), (0, h, d), (w, h, d), (w, 0, d)]
-    return ['build_start_zone ""',
+    return [f'build_start_zone "{zone_name}"',
             "build_zone_box " + " ".join(f"{c:.6f}" for corner in corners for c in corner),
             f"build_zone_flags 0 0 0 {1 if inside else 0}",
             f"build_zone_flags_mask {64 if inside else 0}",
-            f"build_zone_is_size_box {0 if inside else 1}",
+            f"build_zone_is_size_box {size_box}",
             "build_zone_prefered_distance 0.000000",
             "build_zone_angle -45.000000",
             f"build_properties {low.x:.6f} {low.y:.6f} {low.z:.6f} 1.000000 0.000000 0.000000 0.000000",
@@ -545,12 +585,14 @@ def collision_name(stem):
     return f"collision_{stem}.cms"
 
 
-def bld_text(building, stem, inside, ground, ways, with_collision):
+def bld_text(building, stem, mark, zones, ways, with_collision, extras):
+    """mark: what the DLL is told about the file; zones: (low corner, high corner, kind); extras: the lines of lamps and doors."""
     low, high = building.low(), building.high()
     lines = [f"build_global_boundingbox {low.x:.6f} {low.y:.6f} {low.z:.6f} {high.x:.6f} {high.y:.6f} {high.z:.6f} ",
+             f"{MARK} {mark}",
              f"build_building_properties {high.y:.6f}"]
-    for number, (a, b, is_inside) in enumerate([(a, b, True) for a, b in inside] + [(a, b, False) for a, b in ground]):
-        lines += zone_lines(number, a, b, is_inside)
+    for number, (a, b, kind) in enumerate(zones):
+        lines += zone_lines(number, a, b, kind)
     lines += [f'build_ctg "{stem}.bms"', "build_find_position", ""]
     lines += ways
     lines.append(f'build_start_mesh "{stem}.bms"')
@@ -559,7 +601,7 @@ def bld_text(building, stem, inside, ground, ways, with_collision):
     lines += ["build_main_building", "build_objectflag 1", "build_zero_coords",
               "build_properties 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000",
               f'build_objectname "{stem}#  1" 0', ""]
-    return "\r\n".join(lines)
+    return "\r\n".join(lines + extras + [""] * bool(extras))
 
 
 def collision_kind(face, hidden):
@@ -612,10 +654,19 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
 
     os.makedirs(folder, exist_ok=True)
     pictures = Pictures(building, folder)
-    report, stems = [], []
+    old_doors = written_doors(os.path.join(folder, name + ".bld"))
+    door_stems = [f"{name}_door_{number}" for number in range(1, len(building.doors) + 1)]
+    for door, stem in zip(building.doors, door_stems):
+        try:
+            things.write_door(door, stem, folder, pictures, collision_name)
+        except ValueError as error:
+            raise BuildingError(str(error))
+    for stem in old_doors - set(door_stems):
+        remove_files(folder, stem)
+    extras = things.lamp_lines(building.lamps) + things.door_lines(building.doors, door_stems)
+    report = []
     for number in range(1, files + 1):
         stem = name if number == 1 else f"{name}_{number}"
-        stems.append(stem)
         last = number == files
 
         def part_here(face):
@@ -654,15 +705,53 @@ def write_building(collection, folder, hide_storeys=True, walk_points=True):
                 file.write(cms.write(cms.build(kinds)))
         boxes = [box for storey in (inside if last else inside[:number]) for box in storey]
         with open(path + ".bld", "w", encoding="cp1251", newline="") as file:
-            file.write(bld_text(building, stem, boxes, footprint(building) if number == 1 else [],
-                                ways if number == 1 else [], bool(kinds)))
+            zones = [(a, b, "inside") for a, b in boxes]
+            if number == 1:
+                zones += [(a, b, "ground") for a, b in footprint(building)]
+            if not last:
+                zones += [(a, b, "above") for a, b in above_boxes(building, number + 1)]
+            file.write(bld_text(building, stem, f"storeys {files}" if number == 1 else f"storey {number} of {name}", zones,
+                                ways if number == 1 else [], bool(kinds), extras if number == 1 else []))
         report.append(f"{stem}.bld ({len(triangles)} faces, {len(boxes)} inside boxes)")
     report.append(f"{count} storey{'s' if count > 1 else ''}, floors at " + ", ".join(f"{y:.2f}" for y in building.floors))
     report.append(way_report)
+    if building.lamps or building.doors:
+        report.append(f"{len(building.lamps)} lamp{'' if len(building.lamps) == 1 else 's'}, "
+                      f"{len(building.doors)} door{'' if len(building.doors) == 1 else 's'} that open{'s' if len(building.doors) == 1 else ''}")
     if pictures.written:
         report.append(f"{len(pictures.written)} pictures written")
     if pictures.named:
         report.append("pictures used by name, as the game's own: " + ", ".join(sorted(pictures.named)))
+    for number in range(files + 1, MOST_STOREYS + 1):
+        remove_old(folder, name, number)
     if files > 1:
-        report.append("place all of them at the same spot: " + ", ".join(f"{stem}.bld" for stem in stems))
+        report.append(f"place {name}.bld alone: the other storeys come with it")
     return report, warnings
+
+
+def remove_old(folder, name, number):
+    """Takes away a further storey's files that an earlier export of a higher house wrote (only files with our line)."""
+    stem = f"{name}_{number}"
+    path = os.path.join(folder, stem + ".bld")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="cp1251", errors="replace") as file:
+        if f"{MARK} storey {number} of {name}\n" not in file.read():
+            return
+    remove_files(folder, stem)
+
+
+def written_doors(path):
+    """The names of the doors an earlier export wrote for this house."""
+    if not os.path.isfile(path):
+        return set()
+    with open(path, encoding="cp1251", errors="replace") as file:
+        text = file.read()
+    own = re.escape(os.path.splitext(os.path.basename(path))[0])
+    return set(re.findall(rf'build_start_mover "({own}_door_\d+)\.bms"', text)) if MARK in text else set()
+
+
+def remove_files(folder, stem):
+    for old in (stem + ".bld", stem + ".bms", stem + ".vmsp", collision_name(stem)):
+        if os.path.isfile(os.path.join(folder, old)):
+            os.remove(os.path.join(folder, old))
